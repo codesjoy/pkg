@@ -16,6 +16,7 @@ package logger
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -33,6 +34,8 @@ type Config struct {
 	SlowThreshold time.Duration
 	// LogArgs controls whether command args are included in logs.
 	LogArgs bool
+	// IgnoreNil skips error logging when a command returns redis.Nil.
+	IgnoreNil bool
 	// CommandFilter returns true to skip logging a command.
 	CommandFilter func(redis.Cmder) bool
 }
@@ -43,6 +46,7 @@ func DefaultConfig() Config {
 		Logger:        slog.Default(),
 		SlowThreshold: defaultSlowThreshold,
 		LogArgs:       false,
+		IgnoreNil:     false,
 	}
 }
 
@@ -51,6 +55,7 @@ type hook struct {
 	logger        *slog.Logger
 	slowThreshold time.Duration
 	logArgs       bool
+	ignoreNil     bool
 	commandFilter func(redis.Cmder) bool
 }
 
@@ -63,6 +68,7 @@ func New(cfg Config) redis.Hook {
 		logger:        normalized.Logger,
 		slowThreshold: normalized.SlowThreshold,
 		logArgs:       normalized.LogArgs,
+		ignoreNil:     normalized.IgnoreNil,
 		commandFilter: normalized.CommandFilter,
 	}
 }
@@ -77,25 +83,33 @@ func (h *hook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		start := time.Now()
 		err := next(ctx, cmd)
+		duration := time.Since(start)
 
+		isErr := h.isLoggableError(err)
+		if !isErr && duration < h.slowThreshold {
+			return err
+		}
 		if h.shouldSkip(cmd) {
 			return err
 		}
 
-		duration := time.Since(start)
-		attrs := h.commandAttrs(cmd, duration)
-
-		if err != nil {
-			attrs = append(attrs, slog.String("error", err.Error()))
-			h.logger.ErrorContext(ctx, "xredis command failed", attrs...)
+		level := slog.LevelWarn
+		msg := "xredis command slow"
+		if isErr {
+			level = slog.LevelError
+			msg = "xredis command failed"
+		}
+		if !h.logger.Enabled(ctx, level) {
 			return err
 		}
 
-		if duration >= h.slowThreshold {
-			h.logger.WarnContext(ctx, "xredis command slow", attrs...)
+		var buf [4]slog.Attr
+		attrs := h.appendCommandAttrs(buf[:0], cmd, duration)
+		if isErr {
+			attrs = append(attrs, slog.String("error", err.Error()))
 		}
-
-		return nil
+		h.logger.LogAttrs(ctx, level, msg, attrs...)
+		return err
 	}
 }
 
@@ -104,26 +118,64 @@ func (h *hook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Process
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		start := time.Now()
 		err := next(ctx, cmds)
+		duration := time.Since(start)
 
+		logErr, isErr := h.resolvePipelineError(err, cmds)
+		if !isErr && duration < h.slowThreshold {
+			return err
+		}
 		if h.shouldSkipPipeline(cmds) {
 			return err
 		}
 
-		duration := time.Since(start)
-		attrs := h.pipelineAttrs(cmds, duration)
-
-		if err != nil {
-			attrs = append(attrs, slog.String("error", err.Error()))
-			h.logger.ErrorContext(ctx, "xredis pipeline failed", attrs...)
+		level := slog.LevelWarn
+		msg := "xredis pipeline slow"
+		if isErr {
+			level = slog.LevelError
+			msg = "xredis pipeline failed"
+		}
+		if !h.logger.Enabled(ctx, level) {
 			return err
 		}
 
-		if duration >= h.slowThreshold {
-			h.logger.WarnContext(ctx, "xredis pipeline slow", attrs...)
+		var buf [5]slog.Attr
+		attrs := h.appendPipelineAttrs(buf[:0], cmds, duration)
+		if isErr {
+			attrs = append(attrs, slog.String("error", logErr.Error()))
 		}
-
-		return nil
+		h.logger.LogAttrs(ctx, level, msg, attrs...)
+		return err
 	}
+}
+
+// isLoggableError reports whether err should be logged at error level.
+func (h *hook) isLoggableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if h.ignoreNil && errors.Is(err, redis.Nil) {
+		return false
+	}
+	return true
+}
+
+// resolvePipelineError determines whether a pipeline result contains a loggable error.
+func (h *hook) resolvePipelineError(err error, cmds []redis.Cmder) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if !h.ignoreNil || !errors.Is(err, redis.Nil) {
+		return err, true
+	}
+	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
+		if cmdErr := cmd.Err(); cmdErr != nil && !errors.Is(cmdErr, redis.Nil) {
+			return cmdErr, true
+		}
+	}
+	return nil, false
 }
 
 // shouldSkip returns true when the command should be excluded from logging.
@@ -151,28 +203,34 @@ func (h *hook) shouldSkipPipeline(cmds []redis.Cmder) bool {
 	return true
 }
 
-// commandAttrs builds slog attributes for a single command log entry.
-func (h *hook) commandAttrs(cmd redis.Cmder, duration time.Duration) []any {
-	attrs := make([]any, 0, 4)
-	attrs = append(attrs,
+// appendCommandAttrs appends slog attributes for a single command log entry.
+func (h *hook) appendCommandAttrs(
+	dst []slog.Attr,
+	cmd redis.Cmder,
+	duration time.Duration,
+) []slog.Attr {
+	dst = append(dst,
 		slog.String("command", commandName(cmd)),
 		slog.Duration("duration", duration),
 	)
 	if h.logArgs && cmd != nil {
-		attrs = append(attrs, slog.Any("args", cmd.Args()))
+		dst = append(dst, slog.Any("args", cmd.Args()))
 	}
-	return attrs
+	return dst
 }
 
-// pipelineAttrs builds slog attributes for a pipeline log entry.
-func (h *hook) pipelineAttrs(cmds []redis.Cmder, duration time.Duration) []any {
+// appendPipelineAttrs appends slog attributes for a pipeline log entry.
+func (h *hook) appendPipelineAttrs(
+	dst []slog.Attr,
+	cmds []redis.Cmder,
+	duration time.Duration,
+) []slog.Attr {
 	names := make([]string, 0, len(cmds))
 	for _, cmd := range cmds {
 		names = append(names, commandName(cmd))
 	}
 
-	attrs := make([]any, 0, 5)
-	attrs = append(attrs,
+	dst = append(dst,
 		slog.Int("command_count", len(cmds)),
 		slog.Any("commands", names),
 		slog.Duration("duration", duration),
@@ -187,10 +245,10 @@ func (h *hook) pipelineAttrs(cmds []redis.Cmder, duration time.Duration) []any {
 			}
 			args = append(args, cmd.Args())
 		}
-		attrs = append(attrs, slog.Any("args", args))
+		dst = append(dst, slog.Any("args", args))
 	}
 
-	return attrs
+	return dst
 }
 
 // commandName returns the Redis command name, falling back to the type name
@@ -199,11 +257,11 @@ func commandName(cmd redis.Cmder) string {
 	if cmd == nil {
 		return "unknown"
 	}
-	if cmd.FullName() != "" {
-		return cmd.FullName()
+	if name := cmd.FullName(); name != "" {
+		return name
 	}
-	if cmd.Name() != "" {
-		return cmd.Name()
+	if name := cmd.Name(); name != "" {
+		return name
 	}
 	return fmt.Sprintf("%T", cmd)
 }

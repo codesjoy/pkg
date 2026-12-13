@@ -137,6 +137,124 @@ func TestHookPipelineSlow(t *testing.T) {
 	require.NotContains(t, entries[0].Attrs, "args")
 }
 
+func TestHookIgnoreNil(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default logs redis.Nil as error", func(t *testing.T) {
+		handler := &memoryHandler{}
+		hook := New(Config{
+			Logger:        slog.New(handler),
+			SlowThreshold: time.Second,
+		})
+		process := hook.ProcessHook(func(_ context.Context, _ redis.Cmder) error {
+			return redis.Nil
+		})
+
+		err := process(context.Background(), redis.NewCmd(context.Background(), "get", "missing"))
+		require.ErrorIs(t, err, redis.Nil)
+		require.Len(t, handler.Entries(), 1)
+		require.Equal(t, slog.LevelError, handler.Entries()[0].Level)
+	})
+
+	t.Run("IgnoreNil skips fast redis.Nil error but preserves returned error", func(t *testing.T) {
+		handler := &memoryHandler{}
+		hook := New(Config{
+			Logger:        slog.New(handler),
+			SlowThreshold: 10 * time.Millisecond,
+			IgnoreNil:     true,
+		})
+		process := hook.ProcessHook(func(_ context.Context, _ redis.Cmder) error {
+			return redis.Nil
+		})
+
+		err := process(context.Background(), redis.NewCmd(context.Background(), "get", "missing"))
+		require.ErrorIs(t, err, redis.Nil)
+		require.Empty(t, handler.Entries())
+
+		processSlowNil := hook.ProcessHook(func(_ context.Context, _ redis.Cmder) error {
+			time.Sleep(15 * time.Millisecond)
+			return redis.Nil
+		})
+		err = processSlowNil(
+			context.Background(),
+			redis.NewCmd(context.Background(), "xreadgroup", "jobs"),
+		)
+		require.ErrorIs(t, err, redis.Nil)
+		require.Len(t, handler.Entries(), 1)
+		require.Equal(t, slog.LevelWarn, handler.Entries()[0].Level)
+		require.Equal(t, "xredis command slow", handler.Entries()[0].Message)
+	})
+
+	t.Run("IgnoreNil on pipeline skips pure redis.Nil but logs real cmd error", func(t *testing.T) {
+		handler := &memoryHandler{}
+		hook := New(Config{
+			Logger:        slog.New(handler),
+			SlowThreshold: time.Second,
+			IgnoreNil:     true,
+		})
+
+		missCmd := redis.NewCmd(context.Background(), "get", "k1")
+		missCmd.SetErr(redis.Nil)
+
+		pipelineNil := hook.ProcessPipelineHook(func(_ context.Context, _ []redis.Cmder) error {
+			return redis.Nil
+		})
+		err := pipelineNil(context.Background(), []redis.Cmder{missCmd})
+		require.ErrorIs(t, err, redis.Nil)
+		require.Empty(t, handler.Entries())
+
+		failCmd := redis.NewCmd(context.Background(), "hget", "k2", "f")
+		failCmd.SetErr(errors.New("WRONGTYPE"))
+		err = pipelineNil(context.Background(), []redis.Cmder{missCmd, failCmd})
+		require.ErrorIs(t, err, redis.Nil)
+		require.Len(t, handler.Entries(), 1)
+		require.Equal(t, slog.LevelError, handler.Entries()[0].Level)
+		require.Equal(t, "WRONGTYPE", handler.Entries()[0].Attrs["error"])
+	})
+}
+
+func BenchmarkProcessHookFastPath(b *testing.B) {
+	hook := New(Config{
+		Logger:        slog.New(&memoryHandler{}),
+		SlowThreshold: time.Second,
+		LogArgs:       true,
+	})
+	process := hook.ProcessHook(func(_ context.Context, _ redis.Cmder) error {
+		return nil
+	})
+	ctx := context.Background()
+	cmd := redis.NewCmd(ctx, "get", "bench:key")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = process(ctx, cmd)
+	}
+}
+
+func BenchmarkProcessPipelineHookFastPath(b *testing.B) {
+	hook := New(Config{
+		Logger:        slog.New(&memoryHandler{}),
+		SlowThreshold: time.Second,
+		LogArgs:       true,
+	})
+	pipeline := hook.ProcessPipelineHook(func(_ context.Context, _ []redis.Cmder) error {
+		return nil
+	})
+	ctx := context.Background()
+	cmds := []redis.Cmder{
+		redis.NewCmd(ctx, "get", "k1"),
+		redis.NewCmd(ctx, "set", "k2", "v2"),
+		redis.NewCmd(ctx, "expire", "k2", 60),
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = pipeline(ctx, cmds)
+	}
+}
+
 type memoryEntry struct {
 	Message string
 	Level   slog.Level

@@ -16,6 +16,7 @@ package lock
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,6 +202,40 @@ func TestRedlockAutoRenewLosesQuorum(t *testing.T) {
 	require.ErrorIs(t, lease.Release(ctx), ErrLockNotHeld)
 }
 
+func TestRedlockContendedSkipsUnacquiredNodeCleanup(t *testing.T) {
+	ctx := context.Background()
+	var scriptCalls [3]atomic.Int32
+	_, clients := newMiniRedisClients(t, 3)
+	for idx, client := range clients {
+		nodeIdx := idx
+		client.AddHook(&scriptCountHook{count: &scriptCalls[nodeIdx]})
+	}
+
+	locker := newRedlockLocker(t, clients, nil)
+	fullKey := locker.prefixedKey("contended-job")
+
+	// Case 1: All 3 nodes already hold the lock -> 0 nodes acquired -> 0 cleanup scripts executed.
+	for _, client := range clients {
+		require.NoError(t, client.Set(ctx, fullKey, "other-owner", time.Minute).Err())
+	}
+	_, err := locker.TryAcquire(ctx, "contended-job", time.Second)
+	require.ErrorIs(t, err, ErrNotObtained)
+	for idx := range scriptCalls {
+		require.Zero(t, scriptCalls[idx].Load())
+	}
+
+	// Case 2: Only node 2 is free -> quorum fails -> cleanup script never touches nodes 0 or 1,
+	// and node 2 is guaranteed clean (either fast-canceled before SetNX or rolled back).
+	require.NoError(t, clients[2].Del(ctx, fullKey).Err())
+	_, err = locker.TryAcquire(ctx, "contended-job", time.Second)
+	require.ErrorIs(t, err, ErrNotObtained)
+	require.Zero(t, scriptCalls[0].Load())
+	require.Zero(t, scriptCalls[1].Load())
+	exists, err := clients[2].Exists(ctx, fullKey).Result()
+	require.NoError(t, err)
+	require.Zero(t, exists)
+}
+
 func newRedlockLocker(
 	t *testing.T,
 	clients []redis.UniversalClient,
@@ -279,3 +314,28 @@ func (h *sleepHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Pr
 }
 
 var _ redis.Hook = (*sleepHook)(nil)
+
+type scriptCountHook struct {
+	count *atomic.Int32
+}
+
+func (h *scriptCountHook) DialHook(next redis.DialHook) redis.DialHook {
+	return next
+}
+
+func (h *scriptCountHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd != nil && (cmd.Name() == "eval" || cmd.Name() == "evalsha") {
+			h.count.Add(1)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *scriptCountHook) ProcessPipelineHook(
+	next redis.ProcessPipelineHook,
+) redis.ProcessPipelineHook {
+	return next
+}
+
+var _ redis.Hook = (*scriptCountHook)(nil)

@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/codesjoy/pkg/basic/xredis/internal/xutil"
 )
 
 var (
@@ -113,7 +115,7 @@ func (c *RedlockConfig) Validate() error {
 	}
 	// Verify no peer is nil.
 	for idx, peer := range c.Peers {
-		if isNilClient(peer) {
+		if xutil.IsNil(peer) {
 			return fmt.Errorf("redlock peer at index %d: %w", idx, ErrNilClient)
 		}
 	}

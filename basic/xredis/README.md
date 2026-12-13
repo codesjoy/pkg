@@ -45,6 +45,7 @@ func main() {
 		xredis.WithLogger(logger.Config{
 			Logger:        slog.Default(),
 			SlowThreshold: 200 * time.Millisecond,
+			IgnoreNil:     true, // optional: skip error logs on redis.Nil cache misses
 		}),
 	)
 	if err != nil {

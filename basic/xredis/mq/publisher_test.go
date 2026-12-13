@@ -16,6 +16,8 @@ package mq
 
 import (
 	"context"
+	"hash/fnv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -136,6 +138,154 @@ func TestPublishRequiresStreamWithoutDefault(t *testing.T) {
 
 	_, err = publisher.Publish(context.Background(), &Message{Payload: []byte("one")})
 	require.ErrorIs(t, err, ErrMessageStreamRequired)
+}
+
+func TestPublishBatchPipelinedSingleRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	client := newTestClient(t)
+	var singleCalls, pipelineCalls atomic.Int32
+	client.AddHook(&batchMonitorHook{
+		singleCalls:   &singleCalls,
+		pipelineCalls: &pipelineCalls,
+	})
+
+	publisher, err := NewPublisher(client, PublisherConfig{
+		DefaultStream:     "jobs",
+		OrderedShardCount: 4,
+	})
+	require.NoError(t, err)
+
+	results, err := publisher.PublishBatch(
+		context.Background(),
+		&Message{Payload: []byte("m1"), Headers: map[string]string{"x-order-key": "u1"}},
+		&Message{Payload: []byte("m2"), Headers: map[string]string{"x-order-key": "u2"}},
+		&Message{Payload: []byte("m3"), Headers: map[string]string{"x-order-key": "u1"}},
+	)
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	require.Zero(t, singleCalls.Load())
+	require.Equal(t, int32(1), pipelineCalls.Load())
+}
+
+func TestShardForKeyMatchesStdlibFNV1a(t *testing.T) {
+	t.Parallel()
+
+	keys := []string{"", "jobs", "user-42", "order-1", "parallel-a", "中文键-99"}
+	for _, key := range keys {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(key))
+		want := int(h.Sum32() % 8)
+		require.Equal(t, want, shardForKey(key, 8), "key=%q", key)
+	}
+}
+
+func BenchmarkShardForKey(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = shardForKey("order-user-4294967295", 16)
+	}
+}
+
+func BenchmarkPublish(b *testing.B) {
+	mr := miniredis.RunT(b)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	b.Cleanup(func() {
+		_ = client.Close()
+	})
+
+	publisher, err := NewPublisher(client, PublisherConfig{
+		DefaultStream:     "jobs",
+		OrderedShardCount: 8,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := context.Background()
+	msg := &Message{
+		Payload: []byte("benchmark-payload-body-content"),
+		Headers: map[string]string{
+			"kind":        "welcome",
+			"x-order-key": "user-42",
+		},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, pubErr := publisher.Publish(ctx, msg); pubErr != nil {
+			b.Fatal(pubErr)
+		}
+	}
+}
+
+func BenchmarkPublishBatch32(b *testing.B) {
+	mr := miniredis.RunT(b)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	b.Cleanup(func() {
+		_ = client.Close()
+	})
+
+	publisher, err := NewPublisher(client, PublisherConfig{
+		DefaultStream:     "jobs",
+		OrderedShardCount: 8,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := context.Background()
+	batch := make([]*Message, 32)
+	for i := range batch {
+		batch[i] = &Message{
+			Payload: []byte("benchmark-payload-body-content"),
+			Headers: map[string]string{
+				"kind":        "welcome",
+				"x-order-key": "user-42",
+			},
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, pubErr := publisher.PublishBatch(ctx, batch...); pubErr != nil {
+			b.Fatal(pubErr)
+		}
+	}
+}
+
+type batchMonitorHook struct {
+	singleCalls   *atomic.Int32
+	pipelineCalls *atomic.Int32
+}
+
+func (h *batchMonitorHook) DialHook(next redis.DialHook) redis.DialHook {
+	return next
+}
+
+func (h *batchMonitorHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd != nil && cmd.Name() == "xadd" {
+			h.singleCalls.Add(1)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *batchMonitorHook) ProcessPipelineHook(
+	next redis.ProcessPipelineHook,
+) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			if cmd != nil && cmd.Name() == "xadd" {
+				h.pipelineCalls.Add(1)
+				break
+			}
+		}
+		return next(ctx, cmds)
+	}
 }
 
 func newTestClient(t *testing.T) redis.UniversalClient {

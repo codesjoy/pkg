@@ -16,10 +16,10 @@ package xredis
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/codesjoy/pkg/basic/xredis/internal/xutil"
 	logmiddleware "github.com/codesjoy/pkg/basic/xredis/middleware/logger"
 	otelmiddleware "github.com/codesjoy/pkg/basic/xredis/middleware/otel"
 )
@@ -77,7 +77,7 @@ func WithHook(hooks ...redis.Hook) Option {
 			return nil
 		}
 		for idx, hook := range hooks {
-			if isNilHook(hook) {
+			if xutil.IsNil(hook) {
 				return fmt.Errorf("%w at index %d", ErrNilHook, idx)
 			}
 			client.AddHook(hook)
@@ -138,20 +138,4 @@ func applyOptions(client *Client, opts []Option) error {
 // UniversalClient are non-nil.
 func clientReady(client *Client) bool {
 	return client != nil && client.UniversalClient != nil
-}
-
-// isNilHook checks whether a redis.Hook value is nil, handling
-// wrapped pointer/interface types that require reflection.
-func isNilHook(hook redis.Hook) bool {
-	if hook == nil {
-		return true
-	}
-
-	value := reflect.ValueOf(hook)
-	switch value.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
 }

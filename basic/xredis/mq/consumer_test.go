@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -532,6 +533,192 @@ func TestConsumerMissingOrderHeaderFallsBackToBaseStreamShard(t *testing.T) {
 		},
 		shardStreams,
 	)
+}
+
+func TestConsumerSkipsXPendingOnNewDeliveriesAndThrottlesAutoClaim(t *testing.T) {
+	t.Parallel()
+
+	client, _ := newTestRedis(t)
+	var xpendingCalls, xautoclaimCalls atomic.Int32
+	client.AddHook(&cmdCounterHook{
+		onCmd: func(name string) {
+			switch name {
+			case "xpending":
+				xpendingCalls.Add(1)
+			case "xautoclaim":
+				xautoclaimCalls.Add(1)
+			}
+		},
+	})
+
+	publisher, err := NewPublisher(client, PublisherConfig{
+		DefaultStream:     "jobs",
+		OrderedShardCount: 4,
+	})
+	require.NoError(t, err)
+
+	const totalMessages = 20
+	batch := make([]*Message, totalMessages)
+	for i := 0; i < totalMessages; i++ {
+		batch[i] = &Message{
+			Payload: []byte("item"),
+			Headers: map[string]string{defaultOrderKeyHeader: "order-1"},
+		}
+	}
+	_, err = publisher.PublishBatch(context.Background(), batch...)
+	require.NoError(t, err)
+
+	consumer, err := NewConsumer(client, ConsumerConfig{
+		Stream:            "jobs",
+		Group:             "workers",
+		Consumer:          "c1",
+		Count:             1,
+		OrderedShardCount: 4,
+		OwnedShards:       []int{0, 1, 2, 3},
+		Block:             10 * time.Millisecond,
+		IdleBackoff:       5 * time.Millisecond,
+		AutoClaimMinIdle:  10 * time.Second,
+	})
+	require.NoError(t, err)
+
+	var consumed atomic.Int32
+	err = consumer.Consume(
+		context.Background(),
+		func(_ context.Context, msg *MessageContext) error {
+			require.Equal(t, int64(1), msg.DeliveryCount)
+			if consumed.Add(1) == totalMessages {
+				return consumer.Close()
+			}
+			return nil
+		},
+	)
+	require.ErrorIs(t, err, ErrConsumerClosed)
+
+	// Zero XPENDING RPCs for new '>' deliveries, and XAUTOCLAIM ran only once on startup
+	// (4 shards in 1 pipeline wave) instead of 20 * 4 = 80 times!
+	require.Zero(t, xpendingCalls.Load())
+	require.Equal(t, int32(4), xautoclaimCalls.Load())
+}
+
+func TestConsumerSingleShardCloseInterruptsLongIdleBackoffImmediately(t *testing.T) {
+	t.Parallel()
+
+	client, _ := newTestRedis(t)
+	consumer, err := NewConsumer(client, ConsumerConfig{
+		Stream:           "jobs",
+		Group:            "workers",
+		Consumer:         "c1",
+		ShardCount:       1,
+		Block:            10 * time.Millisecond,
+		IdleBackoff:      5 * time.Second,
+		AutoClaimMinIdle: 10 * time.Second,
+	})
+	require.NoError(t, err)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- consumer.Consume(context.Background(), func(context.Context, *MessageContext) error {
+			return nil
+		})
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	closeStart := time.Now()
+	require.NoError(t, consumer.Close())
+	require.ErrorIs(t, <-errCh, ErrConsumerClosed)
+	require.Less(t, time.Since(closeStart), 500*time.Millisecond)
+}
+
+type cmdCounterHook struct {
+	onCmd func(name string)
+}
+
+func (h *cmdCounterHook) DialHook(next redis.DialHook) redis.DialHook {
+	return next
+}
+
+func (h *cmdCounterHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd != nil && h.onCmd != nil {
+			h.onCmd(cmd.Name())
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *cmdCounterHook) ProcessPipelineHook(
+	next redis.ProcessPipelineHook,
+) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if h.onCmd != nil {
+			for _, cmd := range cmds {
+				if cmd != nil {
+					h.onCmd(cmd.Name())
+				}
+			}
+		}
+		return next(ctx, cmds)
+	}
+}
+
+func BenchmarkConsumerThroughput(b *testing.B) {
+	mr := miniredis.RunT(b)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	b.Cleanup(func() {
+		_ = client.Close()
+	})
+
+	publisher, err := NewPublisher(client, PublisherConfig{DefaultStream: "bench:jobs"})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := context.Background()
+	const chunkSize = 64
+	chunk := make([]*Message, chunkSize)
+	for i := range chunk {
+		chunk[i] = &Message{Payload: []byte("bench-payload")}
+	}
+	for sent := 0; sent < b.N; sent += chunkSize {
+		n := chunkSize
+		if rem := b.N - sent; rem < n {
+			n = rem
+		}
+		if _, pubErr := publisher.PublishBatch(ctx, chunk[:n]...); pubErr != nil {
+			b.Fatal(pubErr)
+		}
+	}
+
+	consumer, err := NewConsumer(client, ConsumerConfig{
+		Stream:           "bench:jobs",
+		Group:            "workers",
+		Consumer:         "c1",
+		Count:            64,
+		Block:            5 * time.Millisecond,
+		IdleBackoff:      time.Millisecond,
+		AutoClaimMinIdle: time.Minute,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	var remaining atomic.Int64
+	remaining.Store(int64(b.N))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	if b.N == 0 {
+		return
+	}
+	consumeErr := consumer.Consume(ctx, func(_ context.Context, _ *MessageContext) error {
+		if remaining.Add(-1) <= 0 {
+			return consumer.Close()
+		}
+		return nil
+	})
+	if !errors.Is(consumeErr, ErrConsumerClosed) {
+		b.Fatal(consumeErr)
+	}
 }
 
 func distinctKeysForShards(shardCount int) (string, string) {

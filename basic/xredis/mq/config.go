@@ -78,10 +78,6 @@ func (cfg *PublisherConfig) Validate() error {
 	if cfg.OrderKeyHeader == "" {
 		cfg.OrderKeyHeader = defaultOrderKeyHeader
 	}
-	// Final sanity check after defaults are applied.
-	if cfg.PayloadField == "" {
-		return fmt.Errorf("mq payload field is required")
-	}
 	return nil
 }
 
@@ -133,6 +129,7 @@ func (cfg *ConsumerConfig) Validate() error {
 	if cfg.Consumer == "" {
 		return ErrConsumerNameRequired
 	}
+
 	// Reject negative numeric fields.
 	if cfg.Block < 0 {
 		return fmt.Errorf("mq block must be non-negative")
@@ -196,38 +193,10 @@ func (cfg *ConsumerConfig) Validate() error {
 	if cfg.IdleBackoff == 0 {
 		cfg.IdleBackoff = defaultIdleBackoff
 	}
-	// Deduplicate and sort owned shards if provided.
+
+	// Deduplicate, sort, and validate owned shard indices if provided.
 	if len(cfg.OwnedShards) > 0 {
 		cfg.OwnedShards = normalizeOwnedShards(cfg.OwnedShards)
-	}
-
-	// Post-default validation: ensure all values are positive.
-	if cfg.Count <= 0 {
-		return fmt.Errorf("mq count must be > 0, got %d", cfg.Count)
-	}
-	if cfg.ShardCount <= 0 {
-		return fmt.Errorf("mq shard count must be > 0, got %d", cfg.ShardCount)
-	}
-	if cfg.ShardQueueSize <= 0 {
-		return fmt.Errorf("mq shard queue size must be > 0, got %d", cfg.ShardQueueSize)
-	}
-	if cfg.Block <= 0 {
-		return fmt.Errorf("mq block must be > 0, got %s", cfg.Block)
-	}
-	if cfg.AutoClaimMinIdle <= 0 {
-		return fmt.Errorf("mq auto claim min idle must be > 0, got %s", cfg.AutoClaimMinIdle)
-	}
-	if cfg.AutoClaimCount <= 0 {
-		return fmt.Errorf("mq auto claim count must be > 0, got %d", cfg.AutoClaimCount)
-	}
-	if cfg.IdleBackoff <= 0 {
-		return fmt.Errorf("mq idle backoff must be > 0, got %s", cfg.IdleBackoff)
-	}
-	if cfg.PayloadField == "" {
-		return fmt.Errorf("mq payload field is required")
-	}
-	// Validate owned shard indices against ordered shard count.
-	if len(cfg.OwnedShards) > 0 {
 		if cfg.OrderedShardCount <= 0 {
 			return fmt.Errorf("mq ordered shard count must be > 0 when owned shards are set")
 		}

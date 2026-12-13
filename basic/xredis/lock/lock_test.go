@@ -415,3 +415,57 @@ func newMiniRedisClientForAddr(t *testing.T, addr string) redis.UniversalClient 
 	})
 	return client
 }
+
+func BenchmarkTryAcquireContended(b *testing.B) {
+	mr := miniredis.RunT(b)
+	client := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{mr.Addr()}})
+	b.Cleanup(func() {
+		_ = client.Close()
+	})
+
+	locker, err := New(client, Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := context.Background()
+	held, err := locker.TryAcquire(ctx, "contended", time.Minute)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		_ = held.Release(ctx)
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = locker.TryAcquire(ctx, "contended", time.Second)
+	}
+}
+
+func BenchmarkTryAcquireAndRelease(b *testing.B) {
+	mr := miniredis.RunT(b)
+	client := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{mr.Addr()}})
+	b.Cleanup(func() {
+		_ = client.Close()
+	})
+
+	locker, err := New(client, Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		lease, acquireErr := locker.TryAcquire(ctx, "bench-job", time.Second)
+		if acquireErr != nil {
+			b.Fatal(acquireErr)
+		}
+		if releaseErr := lease.Release(ctx); releaseErr != nil {
+			b.Fatal(releaseErr)
+		}
+	}
+}

@@ -17,13 +17,15 @@ package lock
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/big"
-	"reflect"
+	"math/rand/v2"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/codesjoy/pkg/basic/xredis/internal/xutil"
 )
 
 // Locker coordinates lock acquisition against Redis.
@@ -35,7 +37,7 @@ type Locker struct {
 
 // New creates a locker backed by redis.UniversalClient.
 func New(client redis.UniversalClient, cfg Config) (*Locker, error) {
-	if isNilClient(client) {
+	if xutil.IsNil(client) {
 		return nil, ErrNilClient
 	}
 	if err := cfg.Validate(); err != nil {
@@ -66,7 +68,12 @@ func (l *Locker) TryAcquire(
 		return nil, err
 	}
 
-	return l.tryAcquire(ctx, key, ttl, acquireCfg)
+	token, err := newToken()
+	if err != nil {
+		return nil, err
+	}
+
+	return l.tryAcquireWithToken(ctx, key, l.prefixedKey(key), ttl, token, acquireCfg)
 }
 
 // Acquire keeps retrying until the lock is obtained or ctx is done.
@@ -85,46 +92,69 @@ func (l *Locker) Acquire(
 		return nil, err
 	}
 
-	// Retry loop: keep trying until success, context cancellation, or a non-ErrNotObtained error.
-	for {
-		lease, err := l.tryAcquire(ctx, key, ttl, acquireCfg)
-		if !errors.Is(err, ErrNotObtained) {
-			return lease, err
-		}
-
-		// Wait with jitter before the next attempt.
-		if err := sleepContext(ctx, l.retryDelay()); err != nil {
-			return nil, err
-		}
-	}
-}
-
-// tryAcquire performs a single acquisition attempt via the configured strategy.
-func (l *Locker) tryAcquire(
-	ctx context.Context,
-	key string,
-	ttl time.Duration,
-	acquireCfg acquireConfig,
-) (*Lease, error) {
-	// Generate a unique token to identify this lock holder.
 	token, err := newToken()
 	if err != nil {
 		return nil, err
 	}
-
-	// Build the full Redis key (prefix + user key) and construct the lease.
 	fullKey := l.prefixedKey(key)
-	lease := newLease(l, key, fullKey, ttl, token)
 
-	// Attempt to acquire the lock through the strategy (single-node or Redlock).
-	if err := l.strategy.tryAcquire(ctx, lease); err != nil {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	// Retry loop: keep trying until success, context cancellation, or a non-ErrNotObtained error.
+	for {
+		lease, err := l.tryAcquireWithToken(ctx, key, fullKey, ttl, token, acquireCfg)
+		if !errors.Is(err, ErrNotObtained) {
+			return lease, err
+		}
+
+		delay := l.retryDelay()
+		if delay <= 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+				continue
+			}
+		}
+
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// tryAcquireWithToken performs a single acquisition attempt using precomputed
+// key and token values, deferring Lease allocation until acquisition succeeds.
+func (l *Locker) tryAcquireWithToken(
+	ctx context.Context,
+	key string,
+	fullKey string,
+	ttl time.Duration,
+	token string,
+	acquireCfg acquireConfig,
+) (*Lease, error) {
+	if err := l.strategy.tryAcquire(ctx, fullKey, token, ttl); err != nil {
 		return nil, err
 	}
-	// If auto-renew is not requested, return the lease as-is.
+
+	lease := newLease(l, key, fullKey, ttl, token)
 	if !acquireCfg.autoRenew {
 		return lease, nil
 	}
-	// Start the background keep-alive goroutine; release the lock on failure.
+
 	if err := lease.startAutoRenew(acquireCfg.autoRenewInterval); err != nil {
 		_ = lease.Release(context.Background())
 		return nil, err
@@ -161,7 +191,7 @@ func newLockStrategy(client redis.UniversalClient, cfg Config) (lockStrategy, er
 
 // validateAcquireInput checks that the locker, key, and ttl are valid.
 func (l *Locker) validateAcquireInput(key string, ttl time.Duration) error {
-	if l == nil || isNilClient(l.client) || l.strategy == nil {
+	if l == nil || l.strategy == nil {
 		return ErrNilClient
 	}
 	if key == "" {
@@ -243,76 +273,20 @@ func buildAcquireConfig(ttl time.Duration, opts []AcquireOption) (acquireConfig,
 	return cfg, nil
 }
 
-// isNilClient checks whether a redis.UniversalClient value is nil,
-// handling wrapped pointer/interface types via reflection.
-func isNilClient(client redis.UniversalClient) bool {
-	if client == nil {
-		return true
-	}
-
-	value := reflect.ValueOf(client)
-	switch value.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
 // newToken generates a cryptographically random hex token for lock ownership.
 func newToken() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := cryptorand.Read(buf); err != nil {
+	var buf [16]byte
+	if _, err := cryptorand.Read(buf[:]); err != nil {
 		return "", err
 	}
-	return hexEncodeToString(buf), nil
+	return hex.EncodeToString(buf[:]), nil
 }
 
 // randomDuration returns a uniformly random duration in [0, max].
-func randomDuration(max time.Duration) time.Duration {
-	if max <= 0 {
+func randomDuration(maxDuration time.Duration) time.Duration {
+	if maxDuration <= 0 {
 		return 0
 	}
-
-	n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(max.Nanoseconds()+1))
-	if err != nil {
-		return 0
-	}
-
-	return time.Duration(n.Int64())
-}
-
-// sleepContext waits for the given delay or until ctx is cancelled.
-func sleepContext(ctx context.Context, delay time.Duration) error {
-	if delay <= 0 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			return nil
-		}
-	}
-
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-// hexEncodeToString encodes raw bytes to a hex string without allocating
-// a format string for each byte.
-func hexEncodeToString(buf []byte) string {
-	const hex = "0123456789abcdef"
-
-	encoded := make([]byte, len(buf)*2)
-	for i, b := range buf {
-		encoded[i*2] = hex[b>>4]
-		encoded[i*2+1] = hex[b&0x0f]
-	}
-	return string(encoded)
+	// #nosec G404 -- non-cryptographic jitter for lock retry backoff.
+	return time.Duration(rand.Int64N(maxDuration.Nanoseconds() + 1))
 }

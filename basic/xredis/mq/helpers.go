@@ -16,12 +16,7 @@ package mq
 
 import (
 	"context"
-	"hash/fnv"
-	"reflect"
 	"strings"
-	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
 // normalizeContext returns context.Background() when ctx is nil.
@@ -32,60 +27,28 @@ func normalizeContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-// isNilClient checks whether a redis.UniversalClient value is nil,
-// handling wrapped pointer/interface types via reflection.
-func isNilClient(client redis.UniversalClient) bool {
-	if client == nil {
-		return true
-	}
-
-	value := reflect.ValueOf(client)
-	switch value.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
-// sleepContext waits for the given delay or until ctx is cancelled.
-func sleepContext(ctx context.Context, delay time.Duration) error {
-	if delay <= 0 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			return nil
-		}
-	}
-
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
 // isBusyGroupError checks whether the error indicates a BUSYGROUP response
 // from XGROUP CREATE (group already exists).
 func isBusyGroupError(err error) bool {
-	return err != nil && len(err.Error()) >= len("BUSYGROUP") &&
-		err.Error()[:len("BUSYGROUP")] == "BUSYGROUP"
+	return err != nil && strings.Contains(err.Error(), "BUSYGROUP")
 }
 
-// shardForKey maps a key to a shard index using FNV-1a hashing.
+// shardForKey maps a key to a shard index using zero-allocation 32-bit FNV-1a hashing.
 func shardForKey(key string, shardCount int) int {
 	if shardCount <= 1 {
 		return 0
 	}
 
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return int(h.Sum32() % uint32(shardCount))
+	const (
+		fnvOffset32 = 2166136261
+		fnvPrime32  = 16777619
+	)
+	h := uint32(fnvOffset32)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= fnvPrime32
+	}
+	return int(h % uint32(shardCount))
 }
 
 // trimSpaceOrEmpty trims whitespace from the value.
@@ -100,20 +63,10 @@ type streamBinding struct {
 	Shard       int
 }
 
-// resolveBaseStream returns the message stream if set, otherwise the default.
-func resolveBaseStream(msg *Message, defaultStream string) string {
-	if msg != nil {
-		if stream := trimSpaceOrEmpty(msg.Stream); stream != "" {
-			return stream
-		}
-	}
-	return trimSpaceOrEmpty(defaultStream)
-}
-
 // resolveLogicalKey returns the ordering key from headers if present,
 // otherwise falls back to the provided value.
 func resolveLogicalKey(headers map[string]string, orderKeyHeader string, fallback string) string {
-	if headers != nil {
+	if len(headers) > 0 {
 		if key := trimSpaceOrEmpty(headers[orderKeyHeader]); key != "" {
 			return key
 		}
@@ -128,30 +81,6 @@ func shardStreamName(baseStream, shardStreamPrefix string, shard int) string {
 		return prefix + ":" + shardLabel(shard)
 	}
 	return baseStream + ":shard:" + shardLabel(shard)
-}
-
-// orderedPublishBinding resolves the target stream binding and logical key
-// for a publish operation, applying sharding when OrderedShardCount > 0.
-func orderedPublishBinding(cfg PublisherConfig, msg *Message) (streamBinding, string, error) {
-	baseStream := resolveBaseStream(msg, cfg.DefaultStream)
-	if baseStream == "" {
-		return streamBinding{}, "", ErrMessageStreamRequired
-	}
-	if cfg.OrderedShardCount <= 0 {
-		return streamBinding{
-			BaseStream:  baseStream,
-			ShardStream: baseStream,
-			Shard:       0,
-		}, resolveLogicalKey(messageHeaders(msg), cfg.OrderKeyHeader, baseStream), nil
-	}
-
-	logicalKey := resolveLogicalKey(messageHeaders(msg), cfg.OrderKeyHeader, baseStream)
-	shard := shardForKey(logicalKey, cfg.OrderedShardCount)
-	return streamBinding{
-		BaseStream:  baseStream,
-		ShardStream: shardStreamName(baseStream, cfg.ShardStreamPrefix, shard),
-		Shard:       shard,
-	}, logicalKey, nil
 }
 
 // consumerBindings builds stream bindings for the consumer: either from

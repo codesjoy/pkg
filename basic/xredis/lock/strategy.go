@@ -24,9 +24,9 @@ import (
 
 // lockStrategy abstracts lock operations for single-node and Redlock modes.
 type lockStrategy interface {
-	tryAcquire(context.Context, *Lease) error
-	release(context.Context, *Lease) error
-	refresh(context.Context, *Lease) error
+	tryAcquire(ctx context.Context, fullKey, token string, ttl time.Duration) error
+	release(ctx context.Context, fullKey, token string) error
+	refresh(ctx context.Context, fullKey, token string, ttl time.Duration) error
 }
 
 // singleNodeStrategy delegates lock operations to a single Redis node.
@@ -35,8 +35,12 @@ type singleNodeStrategy struct {
 }
 
 // tryAcquire uses SET NX to atomically set the key only if it does not exist.
-func (s *singleNodeStrategy) tryAcquire(ctx context.Context, lease *Lease) error {
-	obtained, err := s.client.SetNX(ctx, lease.fullKey, lease.token, lease.ttl).Result()
+func (s *singleNodeStrategy) tryAcquire(
+	ctx context.Context,
+	fullKey, token string,
+	ttl time.Duration,
+) error {
+	obtained, err := s.client.SetNX(ctx, fullKey, token, ttl).Result()
 	if err != nil {
 		return err
 	}
@@ -47,8 +51,8 @@ func (s *singleNodeStrategy) tryAcquire(ctx context.Context, lease *Lease) error
 }
 
 // release runs a Lua script that deletes the key only if the token matches.
-func (s *singleNodeStrategy) release(ctx context.Context, lease *Lease) error {
-	deleted, err := releaseScript.Run(ctx, s.client, []string{lease.fullKey}, lease.token).Int64()
+func (s *singleNodeStrategy) release(ctx context.Context, fullKey, token string) error {
+	deleted, err := releaseScript.Run(ctx, s.client, []string{fullKey}, token).Int64()
 	if err != nil {
 		return err
 	}
@@ -59,13 +63,17 @@ func (s *singleNodeStrategy) release(ctx context.Context, lease *Lease) error {
 }
 
 // refresh runs a Lua script that extends the TTL only if the token matches.
-func (s *singleNodeStrategy) refresh(ctx context.Context, lease *Lease) error {
+func (s *singleNodeStrategy) refresh(
+	ctx context.Context,
+	fullKey, token string,
+	ttl time.Duration,
+) error {
 	extended, err := refreshScript.Run(
 		ctx,
 		s.client,
-		[]string{lease.fullKey},
-		lease.token,
-		lease.ttl.Milliseconds(),
+		[]string{fullKey},
+		token,
+		ttl.Milliseconds(),
 	).Int64()
 	if err != nil {
 		return err
@@ -100,24 +108,61 @@ func newRedlockStrategy(primary redis.UniversalClient, cfg RedlockConfig) *redlo
 
 // tryAcquire attempts to acquire the lock on a quorum of nodes and checks
 // that the remaining validity is positive after accounting for elapsed time
-// and clock drift.
-func (s *redlockStrategy) tryAcquire(ctx context.Context, lease *Lease) error {
+// and clock drift. Only nodes that actually succeeded are rolled back on failure.
+func (s *redlockStrategy) tryAcquire(
+	ctx context.Context,
+	fullKey, token string,
+	ttl time.Duration,
+) error {
 	startedAt := time.Now()
-	successCount := s.countSuccesses(
-		ctx,
-		func(opCtx context.Context, client redis.UniversalClient) bool {
-			ok, err := client.SetNX(opCtx, lease.fullKey, lease.token, lease.ttl).Result()
-			return err == nil && ok
-		},
-	)
-	elapsed := time.Since(startedAt)
-	validity := lease.ttl - elapsed - s.clockDrift
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
 
-	if successCount >= s.quorum && validity > 0 {
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		acquiredBuf [8]redis.UniversalClient
+		acquired    = acquiredBuf[:0]
+		failures    int
+	)
+	maxFailures := len(s.nodes) - s.quorum
+
+	for _, node := range s.nodes {
+		wg.Add(1)
+		go func(client redis.UniversalClient) {
+			defer wg.Done()
+
+			opCtx, cancel := context.WithTimeout(attemptCtx, s.perNodeTimeout)
+			defer cancel()
+
+			ok, err := client.SetNX(opCtx, fullKey, token, ttl).Result()
+			mu.Lock()
+			if err == nil && ok {
+				acquired = append(acquired, client)
+				mu.Unlock()
+				return
+			}
+			failures++
+			quorumImpossible := failures > maxFailures
+			mu.Unlock()
+
+			if quorumImpossible {
+				cancelAttempt()
+			}
+		}(node)
+	}
+
+	wg.Wait()
+	elapsed := time.Since(startedAt)
+	validity := ttl - elapsed - s.clockDrift
+
+	if len(acquired) >= s.quorum && validity > 0 {
 		return nil
 	}
 
-	s.cleanupAcquire(lease)
+	if len(acquired) > 0 {
+		s.cleanupNodes(acquired, fullKey, token)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -125,12 +170,14 @@ func (s *redlockStrategy) tryAcquire(ctx context.Context, lease *Lease) error {
 }
 
 // release runs the release Lua script on all nodes and requires quorum success.
-func (s *redlockStrategy) release(ctx context.Context, lease *Lease) error {
-	successCount := s.countSuccesses(
+func (s *redlockStrategy) release(ctx context.Context, fullKey, token string) error {
+	keys := []string{fullKey}
+	successCount := s.runOnNodes(
 		ctx,
+		s.nodes,
+		false,
 		func(opCtx context.Context, client redis.UniversalClient) bool {
-			deleted, err := releaseScript.Run(opCtx, client, []string{lease.fullKey}, lease.token).
-				Int64()
+			deleted, err := releaseScript.Run(opCtx, client, keys, token).Int64()
 			return err == nil && deleted == 1
 		},
 	)
@@ -141,17 +188,19 @@ func (s *redlockStrategy) release(ctx context.Context, lease *Lease) error {
 }
 
 // refresh runs the refresh Lua script on all nodes and requires quorum success.
-func (s *redlockStrategy) refresh(ctx context.Context, lease *Lease) error {
-	successCount := s.countSuccesses(
+func (s *redlockStrategy) refresh(
+	ctx context.Context,
+	fullKey, token string,
+	ttl time.Duration,
+) error {
+	keys := []string{fullKey}
+	ttlMs := ttl.Milliseconds()
+	successCount := s.runOnNodes(
 		ctx,
+		s.nodes,
+		true,
 		func(opCtx context.Context, client redis.UniversalClient) bool {
-			extended, err := refreshScript.Run(
-				opCtx,
-				client,
-				[]string{lease.fullKey},
-				lease.token,
-				lease.ttl.Milliseconds(),
-			).Int64()
+			extended, err := refreshScript.Run(opCtx, client, keys, token, ttlMs).Int64()
 			return err == nil && extended == 1
 		},
 	)
@@ -161,45 +210,79 @@ func (s *redlockStrategy) refresh(ctx context.Context, lease *Lease) error {
 	return nil
 }
 
-// cleanupAcquire rolls back a failed acquire by releasing the lock on all nodes.
-func (s *redlockStrategy) cleanupAcquire(lease *Lease) {
-	s.countSuccesses(
+// cleanupNodes rolls back a failed acquire by releasing the lock only on
+// the subset of nodes where SetNX actually succeeded.
+func (s *redlockStrategy) cleanupNodes(
+	nodes []redis.UniversalClient,
+	fullKey, token string,
+) {
+	if len(nodes) == 0 {
+		return
+	}
+	keys := []string{fullKey}
+	if len(nodes) == 1 {
+		opCtx, cancel := context.WithTimeout(context.Background(), s.perNodeTimeout)
+		defer cancel()
+		_, _ = releaseScript.Run(opCtx, nodes[0], keys, token).Int64()
+		return
+	}
+	s.runOnNodes(
 		context.Background(),
+		nodes,
+		false,
 		func(opCtx context.Context, client redis.UniversalClient) bool {
-			deleted, err := releaseScript.Run(opCtx, client, []string{lease.fullKey}, lease.token).
-				Int64()
+			deleted, err := releaseScript.Run(opCtx, client, keys, token).Int64()
 			return err == nil && deleted == 1
 		},
 	)
 }
 
-// countSuccesses runs fn concurrently on all nodes with per-node timeouts
-// and returns the number of successful results.
-func (s *redlockStrategy) countSuccesses(
+// runOnNodes runs fn concurrently on target nodes with per-node timeouts
+// and returns the number of successful results. When fastFailQuorum is true,
+// remaining slow operations are canceled once quorum becomes unreachable.
+func (s *redlockStrategy) runOnNodes(
 	ctx context.Context,
+	nodes []redis.UniversalClient,
+	fastFailQuorum bool,
 	fn func(context.Context, redis.UniversalClient) bool,
 ) int {
+	attemptCtx := ctx
+	var cancelAttempt context.CancelFunc
+	if fastFailQuorum {
+		attemptCtx, cancelAttempt = context.WithCancel(ctx)
+		defer cancelAttempt()
+	}
+
 	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		success int
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		success     int
+		failures    int
+		maxFailures = len(nodes) - s.quorum
 	)
 
-	for _, node := range s.nodes {
+	for _, node := range nodes {
 		wg.Add(1)
 		go func(client redis.UniversalClient) {
 			defer wg.Done()
 
-			opCtx, cancel := context.WithTimeout(ctx, s.perNodeTimeout)
+			opCtx, cancel := context.WithTimeout(attemptCtx, s.perNodeTimeout)
 			defer cancel()
 
-			if !fn(opCtx, client) {
+			ok := fn(opCtx, client)
+			mu.Lock()
+			if ok {
+				success++
+				mu.Unlock()
 				return
 			}
-
-			mu.Lock()
-			success++
+			failures++
+			abort := fastFailQuorum && failures > maxFailures
 			mu.Unlock()
+
+			if abort {
+				cancelAttempt()
+			}
 		}(node)
 	}
 

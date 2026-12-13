@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -88,16 +87,15 @@ type HandlerFunc func(context.Context, *MessageContext) error
 // encodeMessage converts a Message into redis.XAddArgs for XADD, placing the
 // payload under cfg.PayloadField and headers under cfg.HeaderPrefix-prefixed keys.
 func encodeMessage(stream string, cfg PublisherConfig, msg *Message) *redis.XAddArgs {
-	values := make([]interface{}, 0, 2+len(msg.Headers)*2)
-	values = append(values, cfg.PayloadField, string(msg.Payload))
-
-	headerKeys := make([]string, 0, len(msg.Headers))
-	for key := range msg.Headers {
-		headerKeys = append(headerKeys, key)
+	values := make([]any, 0, 2+len(msg.Headers)*2)
+	var payload any = ""
+	if len(msg.Payload) > 0 {
+		payload = msg.Payload
 	}
-	sort.Strings(headerKeys)
-	for _, key := range headerKeys {
-		values = append(values, cfg.HeaderPrefix+key, msg.Headers[key])
+	values = append(values, cfg.PayloadField, payload)
+
+	for key, val := range msg.Headers {
+		values = append(values, cfg.HeaderPrefix+key, val)
 	}
 
 	return &redis.XAddArgs{
@@ -135,7 +133,7 @@ func decodeMessage(
 }
 
 // asBytes converts a Redis stream value to a byte slice.
-func asBytes(value interface{}) []byte {
+func asBytes(value any) []byte {
 	switch typed := value.(type) {
 	case nil:
 		return nil
@@ -149,7 +147,7 @@ func asBytes(value interface{}) []byte {
 }
 
 // asString converts a Redis stream value to a string.
-func asString(value interface{}) string {
+func asString(value any) string {
 	switch typed := value.(type) {
 	case nil:
 		return ""

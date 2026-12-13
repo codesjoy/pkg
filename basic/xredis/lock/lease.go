@@ -45,9 +45,6 @@ type Lease struct {
 	// done is closed when the lease finishes (released or lost).
 	done chan struct{}
 
-	// finishOnce ensures finish logic runs exactly once.
-	finishOnce sync.Once
-
 	mu              sync.Mutex
 	released        bool
 	terminalErr     error
@@ -103,7 +100,7 @@ func (l *Lease) Release(ctx context.Context) error {
 		return err
 	}
 
-	err := l.locker.strategy.release(ctx, l)
+	err := l.locker.strategy.release(ctx, l.fullKey, l.token)
 	if err != nil {
 		// Mark the lease as finished if the lock is no longer held.
 		if errors.Is(err, ErrLockNotHeld) {
@@ -122,7 +119,7 @@ func (l *Lease) Refresh(ctx context.Context) error {
 		return err
 	}
 
-	err := l.locker.strategy.refresh(ctx, l)
+	err := l.locker.strategy.refresh(ctx, l.fullKey, l.token, l.ttl)
 	if err != nil {
 		if errors.Is(err, ErrLockNotHeld) {
 			l.finish(ErrLockNotHeld)
@@ -235,7 +232,7 @@ func (l *Lease) ensureUsable() error {
 	if l == nil {
 		return ErrLockNotHeld
 	}
-	if l.locker == nil || isNilClient(l.locker.client) || l.locker.strategy == nil {
+	if l.locker == nil || l.locker.strategy == nil {
 		return ErrNilClient
 	}
 	if l.isReleased() {
@@ -263,13 +260,15 @@ func (l *Lease) clearAutoRenew(done chan struct{}) {
 }
 
 // finish marks the lease as released with the given terminal error and
-// closes the done channel. Safe to call multiple times via sync.Once.
+// closes the done channel. Safe to call multiple times.
 func (l *Lease) finish(err error) {
-	l.finishOnce.Do(func() {
-		l.mu.Lock()
-		l.released = true
-		l.terminalErr = err
+	l.mu.Lock()
+	if l.released {
 		l.mu.Unlock()
-		close(l.done)
-	})
+		return
+	}
+	l.released = true
+	l.terminalErr = err
+	l.mu.Unlock()
+	close(l.done)
 }
