@@ -30,25 +30,23 @@ import (
 // BuildChainFunc builds one topic consume chain around the business handler.
 type BuildChainFunc func(topic string, business consume.HandlerFunc) consume.HandlerFunc
 
+// ChainResolverFunc resolves a pre-compiled consume chain for a topic without locking.
+type ChainResolverFunc func(topic string) consume.HandlerFunc
+
 // ShardRouter maps one logical key to a shard index.
 type ShardRouter func(logicalKey string) int
 
 // Config describes session runtime dependencies.
-// 消费者组会话运行时的配置。
 type Config struct {
-	// ShardCount 是分片数量。
-	ShardCount int
-	// ShardQueueSize 是每个分片队列的缓冲区大小。
+	ShardCount     int
 	ShardQueueSize int
 
-	// ExtractLogicalKey 从消息中提取逻辑键的函数。
-	ExtractLogicalKey router.ConsumeKeyExtractor
-	// ShardForKey 根据逻辑键计算分片索引的函数。
-	ShardForKey ShardRouter
-	// BuildChain 构建指定 topic 的中间件链。
-	BuildChain BuildChainFunc
-	// Business 是最终的业务处理函数。
-	Business consume.HandlerFunc
+	ExtractLogicalKey      router.ConsumeKeyExtractor
+	UseDefaultKeyExtractor bool
+	ShardForKey            ShardRouter
+	BuildChain             BuildChainFunc
+	ChainForTopic          ChainResolverFunc
+	Business               consume.HandlerFunc
 }
 
 func (cfg Config) normalize() Config {
@@ -59,10 +57,13 @@ func (cfg Config) normalize() Config {
 		cfg.ShardQueueSize = 1
 	}
 	if cfg.ExtractLogicalKey == nil {
+		cfg.UseDefaultKeyExtractor = true
 		cfg.ExtractLogicalKey = router.DefaultConsumeKeyExtractor
 	}
 	if cfg.ShardForKey == nil {
-		cfg.ShardForKey = func(string) int { return 0 }
+		cfg.ShardForKey = func(key string) int {
+			return router.ShardForKey(key, cfg.ShardCount)
+		}
 	}
 	if cfg.BuildChain == nil {
 		cfg.BuildChain = func(_ string, business consume.HandlerFunc) consume.HandlerFunc {
@@ -73,15 +74,11 @@ func (cfg Config) normalize() Config {
 }
 
 // Handler implements Sarama ConsumerGroupHandler with sharded ordering.
-// 实现 Sarama ConsumerGroupHandler 接口，使用分片队列保证消息顺序。
 type Handler struct {
-	// cfg 是运行时配置。
 	cfg Config
 
-	// runtimeMu 保护 runtime 字段的读写。
 	runtimeMu sync.RWMutex
-	// runtime 是当前会话的运行时实例。
-	runtime *sessionRuntime
+	runtime   *sessionRuntime
 }
 
 // NewHandler creates a runtime-backed consumer group handler.
@@ -90,9 +87,7 @@ func NewHandler(cfg Config) *Handler {
 }
 
 // Setup initializes one consume session runtime.
-// 在 Sarama rebalance 的 Setup 阶段创建新的会话运行时。
 func (h *Handler) Setup(session sarama.ConsumerGroupSession) error {
-	// 创建新的会话运行时
 	rt := newSessionRuntime(h.cfg, session)
 
 	h.runtimeMu.Lock()
@@ -101,25 +96,22 @@ func (h *Handler) Setup(session sarama.ConsumerGroupSession) error {
 	return nil
 }
 
-// Cleanup waits for runtime workers and returns fatal errors if present.
-// 在 Sarama rebalance 的 Cleanup 阶段关闭运行时并检查致命错误。
+// Cleanup drains remaining buffered shard tasks (unless aborted by a fatal error
+// or session cancellation) and returns fatal errors if present.
 func (h *Handler) Cleanup(_ sarama.ConsumerGroupSession) error {
 	rt := h.getRuntime()
 	if rt == nil {
 		return nil
 	}
 
-	// 关闭运行时，等待工作协程退出
-	rt.shutdown()
-	// 检查是否有致命错误
+	rt.drain()
 	if err := rt.FatalErr(); err != nil {
 		return err
 	}
 	return nil
 }
 
-// ConsumeClaim routes each message into shard workers.
-// 消费消息循环：观察 offset、提取逻辑键、计算分片、构建上下文、入队。
+// ConsumeClaim routes each message from one partition claim into shard workers.
 func (h *Handler) ConsumeClaim(
 	_ sarama.ConsumerGroupSession,
 	claim sarama.ConsumerGroupClaim,
@@ -129,59 +121,68 @@ func (h *Handler) ConsumeClaim(
 		return errors.New("session runtime is not initialized")
 	}
 
+	claimTopic := claim.Topic()
+	claimPartition := claim.Partition()
+	claimTracker := rt.trackerFor(claimTopic, claimPartition)
+	claimFallbackKey := router.FormatPartitionKey(claimTopic, claimPartition)
+
+	var extractor router.ConsumeKeyExtractor
+	if !h.cfg.UseDefaultKeyExtractor {
+		extractor = h.cfg.ExtractLogicalKey
+	}
+
+	poolCtx := rt.pool.Context()
+	shardCount := rt.pool.ShardCount()
+	messages := claim.Messages()
+
 	for {
 		select {
-		case <-rt.ctx.Done():
-			// 运行时已关闭，检查致命错误
+		case <-poolCtx.Done():
 			if err := rt.FatalErr(); err != nil {
 				return err
 			}
-			if errors.Is(rt.ctx.Err(), context.Canceled) {
+			if errors.Is(poolCtx.Err(), context.Canceled) {
 				return nil
 			}
-			return rt.ctx.Err()
-		case msg, ok := <-claim.Messages():
+			return poolCtx.Err()
+		case msg, ok := <-messages:
 			if !ok {
-				// 消息通道关闭，检查致命错误
 				if err := rt.FatalErr(); err != nil {
 					return err
 				}
 				return nil
 			}
+			if msg == nil {
+				continue
+			}
 
-			// 观察 offset 用于连续前沿追踪
-			tracker := rt.trackerFor(msg.Topic, msg.Partition)
+			tracker := claimTracker
+			fallbackKey := claimFallbackKey
+			if msg.Topic != claimTopic || msg.Partition != claimPartition {
+				tracker = rt.trackerFor(msg.Topic, msg.Partition)
+				fallbackKey = ""
+			}
 			tracker.Observe(msg.Offset)
 
-			// 提取逻辑键
-			logicalKey, err := h.cfg.ExtractLogicalKey(msg)
+			logicalKey, err := router.ExtractConsumeKey(extractor, msg, fallbackKey)
 			if err != nil {
 				err = fmt.Errorf("extract logical key: %w", err)
-				rt.setFatal(err)
-				rt.cancel()
+				rt.abort(err)
 				return err
 			}
-			// 空值回退
-			if logicalKey == "" {
-				logicalKey = router.ConsumeFallbackKey(msg)
-			}
 
-			// 计算分片索引
 			shard := h.cfg.ShardForKey(logicalKey)
-			// 校验分片索引合法性
-			if shard < 0 || shard >= len(rt.shards) {
+			if shard < 0 || shard >= shardCount {
 				err = fmt.Errorf(
 					"invalid shard index %d for key %q with shard count %d",
 					shard,
 					logicalKey,
-					len(rt.shards),
+					shardCount,
 				)
-				rt.setFatal(err)
-				rt.cancel()
+				rt.abort(err)
 				return err
 			}
 
-			// 构建 MessageContext
 			msgCtx := &consume.MessageContext{
 				Message:    msg,
 				LogicalKey: logicalKey,
@@ -189,8 +190,10 @@ func (h *Handler) ConsumeClaim(
 				ReceivedAt: time.Now(),
 			}
 
-			// 入队到分片 worker
-			if err := rt.enqueue(&queuedMessage{tracker: tracker, msgCtx: msgCtx}); err != nil {
+			if err := rt.pool.Enqueue(shard, queuedMessage{
+				tracker: tracker,
+				msgCtx:  msgCtx,
+			}); err != nil {
 				if fatalErr := rt.FatalErr(); fatalErr != nil {
 					return fatalErr
 				}
@@ -214,6 +217,7 @@ func (h *Handler) FatalErr() error {
 
 func (h *Handler) getRuntime() *sessionRuntime {
 	h.runtimeMu.RLock()
-	defer h.runtimeMu.RUnlock()
-	return h.runtime
+	rt := h.runtime
+	h.runtimeMu.RUnlock()
+	return rt
 }

@@ -15,29 +15,83 @@
 package router
 
 import (
-	"fmt"
-	"hash/fnv"
+	"errors"
+	"strconv"
 
 	"github.com/IBM/sarama"
 
 	"github.com/codesjoy/pkg/basic/xkafka/middleware/produce"
 )
 
+const (
+	fnvOffset32 = 2166136261
+	fnvPrime32  = 16777619
+)
+
+// ErrNilConsumerMessage indicates consumer message is nil.
+var ErrNilConsumerMessage = errors.New("consumer message is nil")
+
 // ConsumeKeyExtractor derives logical key for consume shard routing.
 type ConsumeKeyExtractor func(*sarama.ConsumerMessage) (string, error)
 
 // DefaultConsumeKeyExtractor extracts message key and falls back to topic:partition.
-// 默认消费者键提取器：优先使用消息 Key，空值时回退到 topic:partition。
 func DefaultConsumeKeyExtractor(msg *sarama.ConsumerMessage) (string, error) {
 	if msg == nil {
-		return "", fmt.Errorf("consumer message is nil")
+		return "", ErrNilConsumerMessage
 	}
-	// 优先使用消息 Key
 	if len(msg.Key) > 0 {
 		return string(msg.Key), nil
 	}
-	// 回退到 topic:partition 格式
 	return ConsumeFallbackKey(msg), nil
+}
+
+// ExtractConsumeKey resolves a logical key using an optional extractor and a
+// pre-formatted fallbackKey (falling back to msg topic:partition when empty).
+func ExtractConsumeKey(
+	extractor ConsumeKeyExtractor,
+	msg *sarama.ConsumerMessage,
+	fallbackKey string,
+) (string, error) {
+	if extractor == nil {
+		if msg == nil {
+			return "", ErrNilConsumerMessage
+		}
+		if len(msg.Key) > 0 {
+			return string(msg.Key), nil
+		}
+		if fallbackKey != "" {
+			return fallbackKey, nil
+		}
+		return ConsumeFallbackKey(msg), nil
+	}
+
+	key, err := extractor(msg)
+	if err != nil {
+		return "", err
+	}
+	if key != "" {
+		return key, nil
+	}
+	if fallbackKey != "" {
+		return fallbackKey, nil
+	}
+	return ConsumeFallbackKey(msg), nil
+}
+
+// FormatPartitionKey formats "topic:partition" using a stack buffer without fmt reflection.
+func FormatPartitionKey(topic string, partition int32) string {
+	var stackBuf [64]byte
+	needed := len(topic) + 1 + 11
+	var buf []byte
+	if needed <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, needed)
+	}
+	buf = append(buf, topic...)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(partition), 10)
+	return string(buf)
 }
 
 // ConsumeFallbackKey returns stable consume fallback key using topic and partition.
@@ -45,7 +99,7 @@ func ConsumeFallbackKey(msg *sarama.ConsumerMessage) string {
 	if msg == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s:%d", msg.Topic, msg.Partition)
+	return FormatPartitionKey(msg.Topic, msg.Partition)
 }
 
 // ProduceDispatchKey picks key used by producer sharded dispatch.
@@ -59,12 +113,30 @@ func ProduceDispatchKey(msg *produce.Message) string {
 	return msg.Topic
 }
 
-// ShardForKey hashes key and maps it into [0, shardCount).
-// 使用 FNV-1a 哈希算法计算键的分片索引，结果在 [0, shardCount) 范围内。
+// ShardForKey hashes key using inline FNV-1a 32-bit and maps it into [0, shardCount)
+// with zero heap allocations.
 func ShardForKey(key string, shardCount int) int {
-	// FNV-1a 哈希计算
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	// 取模映射到分片范围
-	return int(h.Sum32() % uint32(shardCount))
+	if shardCount <= 1 {
+		return 0
+	}
+	h := uint32(fnvOffset32)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= fnvPrime32
+	}
+	return int(h % uint32(shardCount))
+}
+
+// ShardForBytes hashes a byte slice using inline FNV-1a 32-bit and maps it into
+// [0, shardCount) without converting to string.
+func ShardForBytes(key []byte, shardCount int) int {
+	if shardCount <= 1 {
+		return 0
+	}
+	h := uint32(fnvOffset32)
+	for _, b := range key {
+		h ^= uint32(b)
+		h *= fnvPrime32
+	}
+	return int(h % uint32(shardCount))
 }

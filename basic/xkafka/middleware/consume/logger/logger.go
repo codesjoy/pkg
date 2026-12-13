@@ -23,9 +23,7 @@ import (
 )
 
 // Middleware logs message handling outcomes with slog.
-// 消费者日志中间件，使用 slog 记录消息处理结果。
 type Middleware struct {
-	// logger 是结构化日志记录器。
 	logger *slog.Logger
 }
 
@@ -37,8 +35,8 @@ func New(logger *slog.Logger) *Middleware {
 	return &Middleware{logger: logger}
 }
 
-// Handle logs result and forwards execution to next.
-// 记录处理开始时间，调用下游处理器，然后根据结果记录日志。
+// Handle logs result and forwards execution to next, avoiding attribute boxing
+// and short-circuiting when the target log level is disabled.
 func (m *Middleware) Handle(
 	ctx context.Context,
 	msg *consume.MessageContext,
@@ -48,45 +46,42 @@ func (m *Middleware) Handle(
 		return next(ctx, msg)
 	}
 
-	// 记录开始时间
 	start := time.Now()
-	// 调用下游处理器
 	err := next(ctx, msg)
-	// 构建日志属性
-	attrs := logAttrs(msg, time.Since(start))
 
+	level := slog.LevelInfo
 	if err != nil {
-		// 记录失败日志
-		attrs = append(attrs,
-			slog.String("result", "error"),
-			slog.String("error", err.Error()),
-		)
-		m.logger.ErrorContext(ctx, "xkafka handle failed", attrs...)
+		level = slog.LevelError
+	}
+	if !m.logger.Enabled(ctx, level) {
 		return err
 	}
 
-	// 记录成功日志
-	attrs = append(attrs, slog.String("result", "success"))
-	m.logger.InfoContext(ctx, "xkafka handle success", attrs...)
+	var attrs [9]slog.Attr
+	n := fillAttrs(&attrs, msg, time.Since(start))
+	if err != nil {
+		attrs[n] = slog.String("result", "error")
+		attrs[n+1] = slog.String("error", err.Error())
+		m.logger.LogAttrs(ctx, slog.LevelError, "xkafka handle failed", attrs[:n+2]...)
+		return err
+	}
+
+	attrs[n] = slog.String("result", "success")
+	m.logger.LogAttrs(ctx, slog.LevelInfo, "xkafka handle success", attrs[:n+1]...)
 	return nil
 }
 
-// logAttrs 构建消费者日志的结构化属性列表。
-func logAttrs(msg *consume.MessageContext, duration time.Duration) []any {
-	attrs := make([]any, 0, 9)
-	attrs = append(attrs, slog.Duration("duration", duration))
-
+func fillAttrs(dst *[9]slog.Attr, msg *consume.MessageContext, duration time.Duration) int {
+	dst[0] = slog.Duration("duration", duration)
 	if msg == nil || msg.Message == nil {
-		return attrs
+		return 1
 	}
 
-	attrs = append(attrs,
-		slog.String("topic", msg.Message.Topic),
-		slog.Int64("partition", int64(msg.Message.Partition)),
-		slog.Int64("offset", msg.Message.Offset),
-		slog.String("logical_key", msg.LogicalKey),
-		slog.Int("shard", msg.Shard),
-		slog.Int("attempt", msg.Attempt),
-	)
-	return attrs
+	dst[1] = slog.String("topic", msg.Message.Topic)
+	dst[2] = slog.Int64("partition", int64(msg.Message.Partition))
+	dst[3] = slog.Int64("offset", msg.Message.Offset)
+	dst[4] = slog.String("logical_key", msg.LogicalKey)
+	dst[5] = slog.Int("shard", msg.Shard)
+	dst[6] = slog.Int("attempt", msg.Attempt)
+	return 7
 }

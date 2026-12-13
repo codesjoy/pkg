@@ -64,7 +64,8 @@ xkafka/
     ├── runtime/
     │   ├── group/
     │   ├── partition/
-    │   └── producer/
+    │   ├── producer/
+    │   └── shardpool/
     ├── transport/sarama/
     └── store/
 ```

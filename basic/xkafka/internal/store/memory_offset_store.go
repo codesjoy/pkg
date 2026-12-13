@@ -16,41 +16,40 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"sync"
 )
 
+type partitionKey struct {
+	topic     string
+	partition int32
+}
+
 // MemoryOffsetStore stores per-topic/partition offsets in process memory.
-// 进程内内存 offset 存储，使用读写锁保护并发访问。
 type MemoryOffsetStore struct {
-	// mu 保护 offsets 字段的读写。
-	mu sync.RWMutex
-	// offsets 按 "topic:partition" 存储 offset 值。
-	offsets map[string]int64
+	mu      sync.RWMutex
+	offsets map[partitionKey]int64
 }
 
 // NewMemoryOffsetStore creates an empty in-memory offset store.
 func NewMemoryOffsetStore() *MemoryOffsetStore {
-	return &MemoryOffsetStore{offsets: make(map[string]int64)}
+	return &MemoryOffsetStore{offsets: make(map[partitionKey]int64)}
 }
 
 // Load returns last saved next offset.
-// 加载指定 topic:partition 的 offset，支持 context 取消。
 func (s *MemoryOffsetStore) Load(
 	ctx context.Context,
 	topic string,
 	partition int32,
 ) (nextOffset int64, found bool, err error) {
-	// context 取消检查
 	select {
 	case <-ctx.Done():
 		return 0, false, ctx.Err()
 	default:
 	}
 
-	// 读锁查找
+	k := partitionKey{topic: topic, partition: partition}
 	s.mu.RLock()
-	offset, ok := s.offsets[key(topic, partition)]
+	offset, ok := s.offsets[k]
 	s.mu.RUnlock()
 	if !ok {
 		return 0, false, nil
@@ -59,28 +58,21 @@ func (s *MemoryOffsetStore) Load(
 }
 
 // Save persists next offset for topic and partition.
-// 保存指定 topic:partition 的 offset，支持 context 取消。
 func (s *MemoryOffsetStore) Save(
 	ctx context.Context,
 	topic string,
 	partition int32,
 	nextOffset int64,
 ) error {
-	// context 取消检查
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
 	}
 
-	// 写锁保存
+	k := partitionKey{topic: topic, partition: partition}
 	s.mu.Lock()
-	s.offsets[key(topic, partition)] = nextOffset
+	s.offsets[k] = nextOffset
 	s.mu.Unlock()
 	return nil
-}
-
-// key 生成 "topic:partition" 格式的存储键。
-func key(topic string, partition int32) string {
-	return fmt.Sprintf("%s:%d", topic, partition)
 }

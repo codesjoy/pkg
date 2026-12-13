@@ -108,6 +108,19 @@ func TestProducerConfigValidatePoliciesAndTopicHandlers(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unsupported chain mode")
 	})
+
+	t.Run("trims whitespace around topic handler keys", func(t *testing.T) {
+		paddedKey := "  orders  "
+		cfg := ProducerConfig{
+			Brokers: []string{"127.0.0.1:9092"},
+			TopicHandlers: map[string]ProduceTopicHandlers{
+				paddedKey: {},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		_, ok := cfg.TopicHandlers["orders"]
+		require.True(t, ok)
+	})
 }
 
 func TestProducerConfigValidateDispatchModes(t *testing.T) {

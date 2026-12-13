@@ -23,9 +23,7 @@ import (
 )
 
 // Middleware logs producer handling outcomes with slog.
-// 生产者日志中间件，使用 slog 记录消息发送结果。
 type Middleware struct {
-	// logger 是结构化日志记录器。
 	logger *slog.Logger
 }
 
@@ -37,8 +35,8 @@ func New(logger *slog.Logger) *Middleware {
 	return &Middleware{logger: logger}
 }
 
-// Handle logs result and forwards execution to next.
-// 记录处理开始时间，调用下游处理器，然后根据结果记录日志。
+// Handle logs result and forwards execution to next, avoiding attribute boxing
+// and short-circuiting when the target log level is disabled.
 func (m *Middleware) Handle(
 	ctx context.Context,
 	msg *phandler.MessageContext,
@@ -48,53 +46,57 @@ func (m *Middleware) Handle(
 		return next(ctx, msg)
 	}
 
-	// 记录开始时间
 	start := time.Now()
-	// 调用下游处理器
 	result, err := next(ctx, msg)
-	// 构建日志属性
-	attrs := logAttrs(msg, result, time.Since(start))
+
+	level := slog.LevelInfo
 	if err != nil {
-		// 记录失败日志
-		attrs = append(attrs,
-			slog.String("result", "error"),
-			slog.String("error", err.Error()),
-		)
-		m.logger.ErrorContext(ctx, "xkafka produce failed", attrs...)
+		level = slog.LevelError
+	}
+	if !m.logger.Enabled(ctx, level) {
+		return result, err
+	}
+
+	var attrs [10]slog.Attr
+	n := fillAttrs(&attrs, msg, result, time.Since(start))
+	if err != nil {
+		attrs[n] = slog.String("result", "error")
+		attrs[n+1] = slog.String("error", err.Error())
+		m.logger.LogAttrs(ctx, slog.LevelError, "xkafka produce failed", attrs[:n+2]...)
 		return nil, err
 	}
 
-	// 记录成功日志
-	attrs = append(attrs, slog.String("result", "success"))
-	m.logger.InfoContext(ctx, "xkafka produce success", attrs...)
+	attrs[n] = slog.String("result", "success")
+	m.logger.LogAttrs(ctx, slog.LevelInfo, "xkafka produce success", attrs[:n+1]...)
 	return result, nil
 }
 
-// logAttrs 构建生产者日志的结构化属性列表。
-func logAttrs(msg *phandler.MessageContext, result *phandler.Result, duration time.Duration) []any {
-	attrs := make([]any, 0, 10)
-	attrs = append(attrs, slog.Duration("duration", duration))
+func fillAttrs(
+	dst *[10]slog.Attr,
+	msg *phandler.MessageContext,
+	result *phandler.Result,
+	duration time.Duration,
+) int {
+	dst[0] = slog.Duration("duration", duration)
+	n := 1
 
 	if msg != nil {
-		attrs = append(attrs,
-			slog.Int("attempt", msg.Attempt),
-			slog.String("dispatch_key", msg.DispatchKey),
-			slog.Int("worker", msg.Worker),
-		)
+		dst[n] = slog.Int("attempt", msg.Attempt)
+		dst[n+1] = slog.String("dispatch_key", msg.DispatchKey)
+		dst[n+2] = slog.Int("worker", msg.Worker)
+		n += 3
 		if msg.Message != nil {
-			attrs = append(attrs,
-				slog.String("topic", msg.Message.Topic),
-				slog.String("key", string(msg.Message.Key)),
-			)
+			dst[n] = slog.String("topic", msg.Message.Topic)
+			dst[n+1] = slog.String("key", string(msg.Message.Key))
+			n += 2
 		}
 	}
 
 	if result != nil {
-		attrs = append(attrs,
-			slog.Int64("partition", int64(result.Partition)),
-			slog.Int64("offset", result.Offset),
-		)
+		dst[n] = slog.Int64("partition", int64(result.Partition))
+		dst[n+1] = slog.Int64("offset", result.Offset)
+		n += 2
 	}
 
-	return attrs
+	return n
 }

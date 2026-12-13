@@ -144,6 +144,35 @@ func TestGroupConsumerConfigValidateTopicHandlers(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unsupported chain mode")
 	})
+
+	t.Run("trims whitespace around topic handler keys and rejects collisions", func(t *testing.T) {
+		paddedKey := "  orders  "
+		cfg := GroupConsumerConfig{
+			Brokers: []string{"127.0.0.1:9092"},
+			GroupID: "group",
+			Topics:  []string{"orders"},
+			TopicHandlers: map[string]ConsumeTopicHandlers{
+				paddedKey: {},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		_, ok := cfg.TopicHandlers["orders"]
+		require.True(t, ok)
+
+		altPaddedKey := " orders "
+		dupCfg := GroupConsumerConfig{
+			Brokers: []string{"127.0.0.1:9092"},
+			GroupID: "group",
+			Topics:  []string{"orders"},
+			TopicHandlers: map[string]ConsumeTopicHandlers{
+				"orders":     {},
+				altPaddedKey: {},
+			},
+		}
+		err := dupCfg.Validate()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "duplicate topic handler")
+	})
 }
 
 func TestGroupConsumerConfigValidateDefaultsDependencies(t *testing.T) {

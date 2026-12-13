@@ -21,8 +21,6 @@ import (
 	"time"
 
 	"github.com/IBM/sarama"
-
-	"github.com/codesjoy/pkg/basic/xkafka/internal/primitives/pipeline"
 )
 
 // ErrNilHandlerFunc indicates no final consumer message handler is provided.
@@ -50,8 +48,7 @@ func (f Func) Handle(ctx context.Context, msg *MessageContext, next Next) error 
 	return f(ctx, msg, next)
 }
 
-// Compose builds a middleware chain around a final business handler.
-// 从处理器列表构建中间件链：过滤 nil handler，反向嵌套，最终调用 business handler。
+// Compose builds a single-layer middleware chain around a final business handler.
 func Compose(handlers []Handler, final HandlerFunc) HandlerFunc {
 	if final == nil {
 		return func(context.Context, *MessageContext) error {
@@ -59,41 +56,30 @@ func Compose(handlers []Handler, final HandlerFunc) HandlerFunc {
 		}
 	}
 
-	// 将 Handler 接口适配为统一的函数签名
-	adapted := make(
-		[]func(context.Context, *MessageContext, func(context.Context, *MessageContext) error) error,
-		0,
-		len(handlers),
-	)
-	for _, handler := range handlers {
-		// 过滤 nil handler
-		if handler == nil {
+	chained := final
+	for i := len(handlers) - 1; i >= 0; i-- {
+		h := handlers[i]
+		if h == nil {
 			continue
 		}
-		current := handler
-		adapted = append(
-			adapted,
-			func(ctx context.Context, msg *MessageContext, next func(context.Context, *MessageContext) error) error {
-				return current.Handle(ctx, msg, Next(next))
-			},
-		)
+		next := Next(chained)
+		chained = func(ctx context.Context, msg *MessageContext) error {
+			return h.Handle(ctx, msg, next)
+		}
 	}
-
-	// 反向构建嵌套链
-	return pipeline.ComposeError(adapted, final)
+	return chained
 }
 
 // MessageContext contains per-message metadata passed through handlers.
-// 消费者中间件链中传递的每条消息上下文。
 type MessageContext struct {
-	// Message 是原始的 Kafka 消费者消息。
+	// Message is the raw Kafka consumer message.
 	Message *sarama.ConsumerMessage
-	// LogicalKey 是用于分片路由的逻辑键。
+	// LogicalKey is the logical key used for shard routing.
 	LogicalKey string
-	// Shard 是消息被分配到的分片索引。
+	// Shard is the shard index assigned to this message.
 	Shard int
-	// Attempt 是当前处理尝试次数（含首次）。
+	// Attempt is the 1-based handling attempt count.
 	Attempt int
-	// ReceivedAt 是消息被接收的时间。
+	// ReceivedAt is when the message was received by the consumer runtime.
 	ReceivedAt time.Time
 }

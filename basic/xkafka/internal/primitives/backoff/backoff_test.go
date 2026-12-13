@@ -44,3 +44,18 @@ func TestWaitCancel(t *testing.T) {
 	err := Wait(ctx, 50*time.Millisecond)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestExponentialEdgeCasesAndWaitZero(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, 5*time.Millisecond, Exponential(10*time.Millisecond, 5*time.Millisecond, 2, 3))
+	require.Equal(t, 5*time.Millisecond, Exponential(5*time.Millisecond, 10*time.Millisecond, 1, 4))
+	require.Equal(t, time.Second, Exponential(time.Millisecond, time.Second, 2, 10000))
+
+	require.NoError(t, Wait(context.Background(), 0))
+	require.NoError(t, Wait(context.Background(), time.Millisecond))
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, Wait(canceledCtx, 0), context.Canceled)
+}
