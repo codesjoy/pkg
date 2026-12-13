@@ -790,3 +790,108 @@ func insertRelayRecord(t *testing.T, db *gorm.DB, record *outbox.Record) {
 	}
 	*record = shared.DBRecordToRelayRecord(stored)
 }
+
+func TestGORMStoreBatchOperationsAndHotPartitionPagination(t *testing.T) {
+	db := openTestDB(t)
+	autoMigrateTestSchema(t, db)
+
+	store, err := NewGORMStore(GORMStoreConfig{DB: db})
+	if err != nil {
+		t.Fatalf("NewGORMStore returned error: %v", err)
+	}
+
+	now := time.Date(2026, 4, 16, 10, 0, 0, 0, time.UTC)
+
+	// Insert 1 active-sending head + 80 queued pending rows in "hot-partition",
+	// followed by 2 unordered ("") records and 1 "cold-partition" record.
+	activeUntil := now.Add(time.Minute)
+	hotHead := outbox.Record{
+		EventType:    "evt",
+		EventID:      "hot-0",
+		PartitionKey: "hot",
+		Payload:      []byte("hot-0"),
+		Status:       outbox.StatusSending,
+		ClaimOwner:   "other-worker",
+		ClaimUntil:   &activeUntil,
+		AvailableAt:  now.Add(-2 * time.Minute),
+	}
+	insertRelayRecord(t, db, &hotHead)
+
+	batch := make([]*outbox.Record, 0, 83)
+	for i := 0; i < 80; i++ {
+		batch = append(batch, &outbox.Record{
+			EventType:    "evt",
+			EventID:      "hot-queued",
+			PartitionKey: "hot",
+			Payload:      []byte("queued"),
+			AvailableAt:  now.Add(-time.Minute),
+		})
+	}
+	batch = append(batch,
+		&outbox.Record{
+			EventType:    "evt",
+			EventID:      "unordered-1",
+			PartitionKey: "",
+			Payload:      []byte("u1"),
+			AvailableAt:  now,
+		},
+		&outbox.Record{
+			EventType:    "evt",
+			EventID:      "unordered-2",
+			PartitionKey: "",
+			Payload:      []byte("u2"),
+			AvailableAt:  now,
+		},
+		&outbox.Record{
+			EventType:    "evt",
+			EventID:      "cold-1",
+			PartitionKey: "cold",
+			Payload:      []byte("c1"),
+			AvailableAt:  now,
+		},
+	)
+	if err := store.AppendBatch(context.Background(), batch); err != nil {
+		t.Fatalf("AppendBatch returned error: %v", err)
+	}
+
+	// Claim with Limit=5: pagination must skip blocked "hot" backlog and claim
+	// unordered-1, unordered-2, and cold-1 in one call!
+	claimed, err := store.Claim(context.Background(), outbox.ClaimRequest{
+		Owner:    "worker-1",
+		Now:      now,
+		ClaimTTL: time.Minute,
+		Limit:    5,
+	})
+	if err != nil {
+		t.Fatalf("Claim returned error: %v", err)
+	}
+	if len(claimed) != 3 {
+		t.Fatalf("expected 3 claimed records bypassing blocked hot partition, got %d", len(claimed))
+	}
+
+	// Mark first two sent via MarkSentBatch, then delete old sent rows with DeleteBefore.
+	if err := store.MarkSentBatch(
+		context.Background(),
+		[]uint64{claimed[0].ID, claimed[1].ID},
+		outbox.MarkSentRequest{Owner: "worker-1", Now: now, SentAt: now.Add(-time.Hour)},
+	); err != nil {
+		t.Fatalf("MarkSentBatch returned error: %v", err)
+	}
+
+	// Delete third record directly via DeleteSentBatch.
+	if err := store.DeleteSentBatch(
+		context.Background(),
+		[]uint64{claimed[2].ID},
+		outbox.MarkSentRequest{Owner: "worker-1", Now: now, SentAt: now},
+	); err != nil {
+		t.Fatalf("DeleteSentBatch returned error: %v", err)
+	}
+
+	deleted, err := store.DeleteBefore(context.Background(), now, 10)
+	if err != nil {
+		t.Fatalf("DeleteBefore returned error: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("expected 2 sent rows deleted by DeleteBefore, got %d", deleted)
+	}
+}

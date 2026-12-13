@@ -15,6 +15,7 @@
 package outboxgorm
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"testing"
@@ -27,7 +28,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestGORMStoreClaimMySQLUsesDialectSpecificSQL(t *testing.T) {
+func TestGORMStoreClaimMySQLUsesPrimaryKeySkipLockedSQL(t *testing.T) {
 	db, mock, closeFn := openMySQLMockDB(t)
 	defer closeFn()
 
@@ -46,11 +47,18 @@ func TestGORMStoreClaimMySQLUsesDialectSpecificSQL(t *testing.T) {
 		Limit:    1,
 	}
 
+	// Step 1: lightweight lock-free metadata index scan (no payload blob, no CTE/window).
 	mock.ExpectQuery(
-		regexp.QuoteMeta("SELECT records.*") +
-			`[\s\S]*` + regexp.QuoteMeta("PARTITION BY unfinished.partition_key") +
-			`[\s\S]*` + regexp.QuoteMeta("UNION ALL") +
-			`[\s\S]*` + regexp.QuoteMeta("FOR UPDATE SKIP LOCKED"),
+		`SELECT id, partition_key, status, available_at, claim_until FROM .*xevent_outbox_records.* WHERE mode = 'relay' AND status IN \('pending', 'sending'\) AND available_at <= \? ORDER BY available_at ASC, id ASC LIMIT \?`,
+	).
+		WillReturnRows(
+			sqlmock.NewRows([]string{"id", "partition_key", "status", "available_at", "claim_until"}).
+				AddRow(uint64(7), "p1", string(outbox.StatusPending), now, nil),
+		)
+
+	// Step 2: primary-key FOR UPDATE SKIP LOCKED + primary-key UPDATE (no second SELECT *).
+	mock.ExpectQuery(
+		`SELECT \* FROM .*xevent_outbox_records.* WHERE id IN \(\?\)[\s\S]*FOR UPDATE SKIP LOCKED`,
 	).
 		WillReturnRows(outboxRows(outbox.Record{
 			ID:           7,
@@ -63,23 +71,10 @@ func TestGORMStoreClaimMySQLUsesDialectSpecificSQL(t *testing.T) {
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		}))
-	mock.ExpectExec(`UPDATE .*xevent_outbox_records.*claim_owner.*`).
+	mock.ExpectExec(
+		`UPDATE .*xevent_outbox_records.* SET status = 'sending', claim_owner = \?, claim_until = \?, attempts = attempts \+ 1, updated_at = \? WHERE id IN \(\?\)`,
+	).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(`SELECT .* FROM .*xevent_outbox_records.*claim_owner.*`).
-		WillReturnRows(outboxRows(outbox.Record{
-			ID:           7,
-			EventType:    "evt",
-			EventID:      "evt-7",
-			PartitionKey: "p1",
-			Payload:      []byte("payload"),
-			Status:       outbox.StatusSending,
-			Attempts:     1,
-			ClaimOwner:   "relay-1",
-			ClaimUntil:   &claimUntil,
-			AvailableAt:  now,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}))
 
 	claimed, err := store.claimMySQL(db, req, claimUntil)
 	if err != nil {
@@ -88,7 +83,9 @@ func TestGORMStoreClaimMySQLUsesDialectSpecificSQL(t *testing.T) {
 	if len(claimed) != 1 {
 		t.Fatalf("expected 1 claimed record, got %d", len(claimed))
 	}
-	if claimed[0].Status != outbox.StatusSending || claimed[0].ClaimOwner != "relay-1" {
+	if claimed[0].Status != outbox.StatusSending ||
+		claimed[0].ClaimOwner != "relay-1" ||
+		claimed[0].Attempts != 1 {
 		t.Fatalf("unexpected claimed record: %#v", claimed[0])
 	}
 
@@ -97,7 +94,7 @@ func TestGORMStoreClaimMySQLUsesDialectSpecificSQL(t *testing.T) {
 	}
 }
 
-func TestGORMStoreClaimPostgresUsesReturningSQL(t *testing.T) {
+func TestGORMStoreClaimPostgresUsesPrimaryKeyReturningSQL(t *testing.T) {
 	db, mock, closeFn := openPostgresMockDB(t)
 	defer closeFn()
 
@@ -108,6 +105,7 @@ func TestGORMStoreClaimPostgresUsesReturningSQL(t *testing.T) {
 	}
 
 	now := time.Date(2026, 3, 26, 15, 30, 0, 0, time.UTC)
+	expired := now.Add(-time.Minute)
 	claimUntil := now.Add(2 * time.Minute)
 	req := outbox.ClaimRequest{
 		Owner:    "relay-2",
@@ -117,11 +115,15 @@ func TestGORMStoreClaimPostgresUsesReturningSQL(t *testing.T) {
 	}
 
 	mock.ExpectQuery(
-		regexp.QuoteMeta("WITH distinct_partitions AS (") +
-			`[\s\S]*` + regexp.QuoteMeta("WHERE mode = 'relay' AND status = 'pending'") +
-			`[\s\S]*` + regexp.QuoteMeta("WHERE mode = 'relay' AND status = 'sending'") +
-			`[\s\S]*` + regexp.QuoteMeta("LEFT JOIN LATERAL") +
-			`[\s\S]*` + regexp.QuoteMeta("RETURNING records.*"),
+		`SELECT id, partition_key, status, available_at, claim_until FROM .*xevent_outbox_records.* WHERE mode = 'relay' AND status IN \('pending', 'sending'\) AND available_at <= \$1 ORDER BY available_at ASC, id ASC LIMIT \$2`,
+	).
+		WillReturnRows(
+			sqlmock.NewRows([]string{"id", "partition_key", "status", "available_at", "claim_until"}).
+				AddRow(uint64(8), "p2", string(outbox.StatusSending), now, expired),
+		)
+
+	mock.ExpectQuery(
+		`UPDATE .*xevent_outbox_records.* SET status = 'sending'[\s\S]*WHERE id IN \(SELECT id FROM .*xevent_outbox_records.* WHERE id IN \(\$4\)[\s\S]*FOR UPDATE SKIP LOCKED\) RETURNING \*`,
 	).
 		WillReturnRows(outboxRows(outbox.Record{
 			ID:           8,
@@ -144,6 +146,50 @@ func TestGORMStoreClaimPostgresUsesReturningSQL(t *testing.T) {
 	}
 	if len(claimed) != 1 || claimed[0].ClaimOwner != "relay-2" {
 		t.Fatalf("unexpected claimed records: %#v", claimed)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sqlmock expectations: %v", err)
+	}
+}
+
+func TestGORMStoreMarkSentBatchAndDeleteBeforeMySQL(t *testing.T) {
+	db, mock, closeFn := openMySQLMockDB(t)
+	defer closeFn()
+
+	store, err := NewGORMStore(GORMStoreConfig{
+		DB:      db,
+		Dialect: GORMStoreDialectMySQL,
+	})
+	if err != nil {
+		t.Fatalf("NewGORMStore returned error: %v", err)
+	}
+
+	now := time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC)
+	mock.ExpectExec(
+		`UPDATE .*xevent_outbox_records.* SET status = 'sent'.* WHERE id IN \(\?,\?\) AND mode = 'relay' AND status = 'sending' AND claim_owner = \?`,
+	).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+
+	if err := store.MarkSentBatch(
+		context.Background(),
+		[]uint64{10, 11},
+		outbox.MarkSentRequest{Owner: "relay-1", Now: now, SentAt: now},
+	); err != nil {
+		t.Fatalf("MarkSentBatch returned error: %v", err)
+	}
+
+	mock.ExpectExec(
+		`DELETE FROM .*xevent_outbox_records.* WHERE mode = 'relay' AND status = 'sent' AND sent_at < \? ORDER BY sent_at ASC, id ASC LIMIT \?`,
+	).
+		WillReturnResult(sqlmock.NewResult(0, 5))
+
+	deleted, err := store.DeleteBefore(context.Background(), now, 100)
+	if err != nil {
+		t.Fatalf("DeleteBefore returned error: %v", err)
+	}
+	if deleted != 5 {
+		t.Fatalf("expected 5 deleted rows, got %d", deleted)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {

@@ -60,7 +60,10 @@ type GORMStore struct {
 	tableName string
 }
 
-var _ debezium.Store = (*GORMStore)(nil)
+var (
+	_ debezium.Store         = (*GORMStore)(nil)
+	_ debezium.BatchAppender = (*GORMStore)(nil)
+)
 
 // NewGORMStore creates a configured GORM-backed Debezium outbox store.
 func NewGORMStore(cfg GORMStoreConfig) (*GORMStore, error) {
@@ -96,6 +99,15 @@ func (s *GORMStore) Append(ctx context.Context, record *debezium.Record) error {
 		return err
 	}
 	return store.AppendDebezium(ctx, record)
+}
+
+// AppendBatch inserts multiple Debezium outbox rows in a single multi-row INSERT.
+func (s *GORMStore) AppendBatch(ctx context.Context, records []*debezium.Record) error {
+	store, err := s.sharedStore()
+	if err != nil {
+		return err
+	}
+	return store.AppendDebeziumBatch(ctx, records)
 }
 
 // DeleteBefore deletes up to limit rows whose created_at is older than cutoff.

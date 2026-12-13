@@ -17,6 +17,7 @@ package nats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	natsio "github.com/nats-io/nats.go"
 
@@ -34,13 +35,17 @@ type PublisherConfig struct {
 	Publisher       *xnats.JetStreamPublisher
 	EventTypeHeader string
 	EventIDHeader   string
+	// BatchConcurrency caps concurrent in-flight Publish calls in BatchSend.
+	// Values <= 0 default to 32.
+	BatchConcurrency int
 }
 
 // Publisher adapts xevent.Publisher onto xnats.JetStreamPublisher.
 type Publisher struct {
-	publisher       publisherAPI
-	eventTypeHeader string
-	eventIDHeader   string
+	publisher        publisherAPI
+	eventTypeHeader  string
+	eventIDHeader    string
+	batchConcurrency int
 }
 
 // NewPublisher creates a JetStream-backed xevent publisher.
@@ -50,9 +55,10 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	}
 
 	return &Publisher{
-		publisher:       cfg.Publisher,
-		eventTypeHeader: normalizeHeaderName(cfg.EventTypeHeader, defaultEventTypeHeader),
-		eventIDHeader:   normalizeHeaderName(cfg.EventIDHeader, defaultEventIDHeader),
+		publisher:        cfg.Publisher,
+		eventTypeHeader:  normalizeHeaderName(cfg.EventTypeHeader, defaultEventTypeHeader),
+		eventIDHeader:    normalizeHeaderName(cfg.EventIDHeader, defaultEventIDHeader),
+		batchConcurrency: normalizeBatchConcurrency(cfg.BatchConcurrency),
 	}, nil
 }
 
@@ -62,12 +68,17 @@ func (p *Publisher) Publish(ctx context.Context, event xevent.Event) error {
 	if err != nil {
 		return err
 	}
-	return p.Send(ctx, outbound)
+	msg, err := p.buildMessage(outbound, false)
+	if err != nil {
+		return err
+	}
+	_, err = p.publisher.Publish(ctx, msg)
+	return err
 }
 
 // Send publishes one xevent.Outbound to JetStream.
 func (p *Publisher) Send(ctx context.Context, outbound *xevent.Outbound) error {
-	msg, err := p.buildMessage(outbound)
+	msg, err := p.buildMessage(outbound, true)
 	if err != nil {
 		return err
 	}
@@ -84,27 +95,62 @@ func (p *Publisher) BatchSend(ctx context.Context, outbounds []*xevent.Outbound)
 	}
 
 	errs := make([]error, len(outbounds))
-
-	var wg sync.WaitGroup
+	type batchItem struct {
+		index int
+		msg   *publish.Message
+	}
+	work := make([]batchItem, 0, len(outbounds))
 	for i, outbound := range outbounds {
-		msg, err := p.buildMessage(outbound)
+		msg, err := p.buildMessage(outbound, true)
 		if err != nil {
 			errs[i] = err
 			continue
 		}
-
-		wg.Add(1)
-		go func(index int, prepared *publish.Message) {
-			defer wg.Done()
-			_, errs[index] = p.publisher.Publish(ctx, prepared)
-		}(i, msg)
+		work = append(work, batchItem{index: i, msg: msg})
 	}
 
+	if len(work) == 0 {
+		return errs
+	}
+	if len(work) == 1 {
+		_, errs[work[0].index] = p.publisher.Publish(ctx, work[0].msg)
+		return errs
+	}
+
+	workers := p.maxBatchConcurrency()
+	if workers > len(work) {
+		workers = len(work)
+	}
+
+	var next atomic.Int64
+	runWorker := func() {
+		for {
+			pos := int(next.Add(1) - 1)
+			if pos >= len(work) {
+				return
+			}
+			item := work[pos]
+			_, errs[item.index] = p.publisher.Publish(ctx, item.msg)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for w := 0; w < workers-1; w++ {
+		go func() {
+			defer wg.Done()
+			runWorker()
+		}()
+	}
+	runWorker()
 	wg.Wait()
 	return errs
 }
 
-func (p *Publisher) buildMessage(outbound *xevent.Outbound) (*publish.Message, error) {
+func (p *Publisher) buildMessage(
+	outbound *xevent.Outbound,
+	copyPayload bool,
+) (*publish.Message, error) {
 	if p == nil || p.publisher == nil {
 		return nil, ErrNilPublisher
 	}
@@ -115,10 +161,19 @@ func (p *Publisher) buildMessage(outbound *xevent.Outbound) (*publish.Message, e
 		return nil, xevent.ErrEventTypeRequired
 	}
 
-	header := make(natsio.Header, 2)
-	header.Add(p.eventTypeHeader, outbound.EventType)
-	if eventID := outbound.EventID; eventID != "" {
-		header.Add(p.eventIDHeader, eventID)
+	var header natsio.Header
+	if eventID := outbound.EventID; eventID != "" && p.eventTypeHeader != p.eventIDHeader {
+		vals := [2]string{outbound.EventType, eventID}
+		header = natsio.Header{
+			p.eventTypeHeader: vals[:1:1],
+			p.eventIDHeader:   vals[1:2:2],
+		}
+	} else {
+		header = make(natsio.Header, 1)
+		header.Add(p.eventTypeHeader, outbound.EventType)
+		if eventID := outbound.EventID; eventID != "" {
+			header.Add(p.eventIDHeader, eventID)
+		}
 	}
 
 	subject := outbound.EventType
@@ -126,9 +181,21 @@ func (p *Publisher) buildMessage(outbound *xevent.Outbound) (*publish.Message, e
 		subject = outbound.Topic
 	}
 
+	payload := outbound.Payload
+	if copyPayload {
+		payload = cloneBytes(payload)
+	}
+
 	return &publish.Message{
 		Subject: subject,
-		Data:    cloneBytes(outbound.Payload),
+		Data:    payload,
 		Header:  header,
 	}, nil
+}
+
+func (p *Publisher) maxBatchConcurrency() int {
+	if p.batchConcurrency > 0 {
+		return p.batchConcurrency
+	}
+	return defaultBatchConcurrency
 }

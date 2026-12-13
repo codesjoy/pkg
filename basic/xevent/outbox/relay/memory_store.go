@@ -22,17 +22,26 @@ import (
 	"time"
 )
 
-// MemoryStore is an in-memory Store implementation useful for tests.
+// MemoryStore is an in-memory Store implementation useful for tests and local flows.
 type MemoryStore struct {
-	mu      sync.Mutex
-	nextID  uint64
-	records map[uint64]Record
+	mu         sync.Mutex
+	nextID     uint64
+	records    map[uint64]Record
+	unfinished map[uint64]struct{}
 }
+
+var (
+	_ Store            = (*MemoryStore)(nil)
+	_ BatchAppender    = (*MemoryStore)(nil)
+	_ BatchSentMarker  = (*MemoryStore)(nil)
+	_ BatchSentDeleter = (*MemoryStore)(nil)
+)
 
 // NewMemoryStore creates a new in-memory outbox store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		records: make(map[uint64]Record),
+		records:    make(map[uint64]Record),
+		unfinished: make(map[uint64]struct{}),
 	}
 }
 
@@ -49,9 +58,41 @@ func (s *MemoryStore) Append(ctx context.Context, record *Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	stored := prepareStoredRecord(*record, time.Now().UTC())
-	// Auto-increment: assign the next ID when the caller did not supply one,
-	// or advance the counter past an explicitly-set ID.
+	s.ensureMapsLocked()
+	stored := s.storeOneLocked(*record, time.Now().UTC())
+	*record = cloneRecord(stored)
+	return nil
+}
+
+// AppendBatch stores multiple records in memory under a single lock acquisition.
+func (s *MemoryStore) AppendBatch(ctx context.Context, records []*Record) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	for _, record := range records {
+		if record == nil {
+			return errors.New("xevent outbox record is nil")
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.ensureMapsLocked()
+	now := time.Now().UTC()
+	for _, record := range records {
+		stored := s.storeOneLocked(*record, now)
+		*record = cloneRecord(stored)
+	}
+	return nil
+}
+
+func (s *MemoryStore) storeOneLocked(input Record, now time.Time) Record {
+	stored := prepareStoredRecord(input, now)
 	if stored.ID == 0 {
 		s.nextID++
 		stored.ID = s.nextID
@@ -60,11 +101,15 @@ func (s *MemoryStore) Append(ctx context.Context, record *Record) error {
 	}
 
 	s.records[stored.ID] = stored
-	*record = cloneRecord(stored)
-	return nil
+	if isUnfinished(stored) {
+		s.unfinished[stored.ID] = struct{}{}
+	} else {
+		delete(s.unfinished, stored.ID)
+	}
+	return stored
 }
 
-// Claim reserves one batch of eligible records.
+// Claim reserves one batch of eligible records in O(N_unfinished) time.
 func (s *MemoryStore) Claim(ctx context.Context, req ClaimRequest) ([]Record, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -79,23 +124,28 @@ func (s *MemoryStore) Claim(ctx context.Context, req ClaimRequest) ([]Record, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Step 1: find claimable candidates (at most one per partition key).
+	if len(s.unfinished) == 0 {
+		return nil, nil
+	}
+
 	candidates := s.claimCandidatesLocked(req)
-	// Step 2: sort by available time then ID for deterministic ordering.
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
 	sort.Slice(candidates, func(i, j int) bool {
 		return recordOrderLess(candidates[i], candidates[j])
 	})
-	// Step 3: apply the batch limit.
 	if len(candidates) > req.Limit {
 		candidates = candidates[:req.Limit]
 	}
 
-	// Step 4: claim each candidate by mutating its status and owner.
 	claimed := make([]Record, 0, len(candidates))
 	claimUntil := req.Now.Add(req.ClaimTTL).UTC()
 	for _, record := range candidates {
 		record = claimRecord(record, req.Owner, claimUntil, req.Now)
 		s.records[record.ID] = record
+		s.unfinished[record.ID] = struct{}{}
 		claimed = append(claimed, cloneRecord(record))
 	}
 
@@ -124,7 +174,84 @@ func (s *MemoryStore) MarkSent(ctx context.Context, req MarkSentRequest) error {
 		record.ClaimUntil = nil
 		record.SentAt = &req.SentAt
 		record.UpdatedAt = req.Now
+		delete(s.unfinished, record.ID)
 	})
+}
+
+// MarkSentBatch marks multiple claimed records as sent atomically under one lock.
+func (s *MemoryStore) MarkSentBatch(
+	ctx context.Context,
+	ids []uint64,
+	req MarkSentRequest,
+) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	req, err := normalizeMarkSentRequest(req)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, id := range ids {
+		if _, err := s.claimedRecordLocked(id, req.Owner); err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		record := s.records[id]
+		record.Status = StatusSent
+		record.LastError = ""
+		record.ClaimOwner = ""
+		record.ClaimUntil = nil
+		sentAt := req.SentAt
+		record.SentAt = &sentAt
+		record.UpdatedAt = req.Now
+		s.records[id] = record
+		delete(s.unfinished, id)
+	}
+	return nil
+}
+
+// DeleteSentBatch deletes multiple claimed records atomically under one lock.
+func (s *MemoryStore) DeleteSentBatch(
+	ctx context.Context,
+	ids []uint64,
+	req MarkSentRequest,
+) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	req, err := normalizeMarkSentRequest(req)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, id := range ids {
+		if _, err := s.claimedRecordLocked(id, req.Owner); err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		delete(s.records, id)
+		delete(s.unfinished, id)
+	}
+	return nil
 }
 
 // Retry requeues one claimed record for a later attempt.
@@ -142,6 +269,7 @@ func (s *MemoryStore) Retry(ctx context.Context, req RetryRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.ensureMapsLocked()
 	return s.updateClaimedRecordLocked(req.ID, req.Owner, func(record *Record) {
 		record.Status = StatusPending
 		record.LastError = req.LastError
@@ -150,6 +278,7 @@ func (s *MemoryStore) Retry(ctx context.Context, req RetryRequest) error {
 		record.SentAt = nil
 		record.AvailableAt = req.NextAvailableAt
 		record.UpdatedAt = req.Now
+		s.unfinished[record.ID] = struct{}{}
 	})
 }
 
@@ -174,28 +303,53 @@ func (s *MemoryStore) MarkFailed(ctx context.Context, req FailRequest) error {
 		record.ClaimOwner = ""
 		record.ClaimUntil = nil
 		record.UpdatedAt = req.Now
+		delete(s.unfinished, record.ID)
 	})
 }
 
-// claimCandidatesLocked returns the earliest unfinished record per partition
-// key that is eligible for claiming. This guarantees ordered delivery within a
-// partition: only the earliest unfinished record per partition is claimable at
-// any time.
+func (s *MemoryStore) ensureMapsLocked() {
+	if s.records == nil {
+		s.records = make(map[uint64]Record)
+	}
+	if s.unfinished == nil {
+		s.unfinished = make(map[uint64]struct{})
+	}
+}
+
+// claimCandidatesLocked returns all due unordered records (PartitionKey == "")
+// plus the earliest unfinished record per non-empty partition key when eligible.
 func (s *MemoryStore) claimCandidatesLocked(req ClaimRequest) []Record {
-	earliestByPartition := make(map[string]Record)
-	for _, record := range s.records {
-		if !isUnfinished(record) {
+	var earliestByPartition map[string]Record
+	var candidates []Record
+
+	for id := range s.unfinished {
+		record, ok := s.records[id]
+		if !ok || !isUnfinished(record) {
+			delete(s.unfinished, id)
+			continue
+		}
+		// Future delayed records can never precede or block an already-due record
+		// under (AvailableAt ASC, ID ASC) ordering.
+		if record.AvailableAt.After(req.Now) {
 			continue
 		}
 
+		if record.PartitionKey == "" {
+			if isClaimEligible(record, req.Now) {
+				candidates = append(candidates, record)
+			}
+			continue
+		}
+
+		if earliestByPartition == nil {
+			earliestByPartition = make(map[string]Record, min(len(s.unfinished), req.Limit*2))
+		}
 		current, exists := earliestByPartition[record.PartitionKey]
 		if !exists || recordOrderLess(record, current) {
 			earliestByPartition[record.PartitionKey] = record
 		}
 	}
 
-	// Filter down to those that pass the time-based eligibility check.
-	candidates := make([]Record, 0, len(earliestByPartition))
 	for _, record := range earliestByPartition {
 		if isClaimEligible(record, req.Now) {
 			candidates = append(candidates, record)
@@ -204,8 +358,6 @@ func (s *MemoryStore) claimCandidatesLocked(req ClaimRequest) []Record {
 	return candidates
 }
 
-// claimRecord applies the claim mutation: transitions to Sending, sets the
-// owner and deadline, and increments the attempt counter.
 func claimRecord(record Record, owner string, claimUntil time.Time, now time.Time) Record {
 	record.Status = StatusSending
 	record.ClaimOwner = owner
@@ -215,8 +367,6 @@ func claimRecord(record Record, owner string, claimUntil time.Time, now time.Tim
 	return record
 }
 
-// updateClaimedRecordLocked is a generic helper that validates ownership of a
-// claimed record and applies an arbitrary update mutation.
 func (s *MemoryStore) updateClaimedRecordLocked(
 	id uint64,
 	owner string,
@@ -231,14 +381,11 @@ func (s *MemoryStore) updateClaimedRecordLocked(
 	return nil
 }
 
-// claimedRecordLocked loads a record by ID and validates that it is currently
-// in the Sending state and owned by the given owner.
 func (s *MemoryStore) claimedRecordLocked(id uint64, owner string) (Record, error) {
 	record, ok := s.records[id]
 	if !ok {
 		return Record{}, ErrRecordNotFound
 	}
-	// Ownership validation: status must be Sending and owner must match.
 	if record.Status != StatusSending || record.ClaimOwner != owner {
 		return Record{}, ErrClaimNotOwned
 	}
@@ -249,11 +396,6 @@ func isUnfinished(record Record) bool {
 	return record.Status == StatusPending || record.Status == StatusSending
 }
 
-// isClaimEligible returns true when a record can be claimed. There are two
-// eligibility paths:
-//   - Pending + available time has passed: fresh record ready for first send.
-//   - Sending + available + claim has expired: orphaned record from a previous
-//     claim that never completed, eligible for re-claim.
 func isClaimEligible(record Record, now time.Time) bool {
 	switch record.Status {
 	case StatusPending:

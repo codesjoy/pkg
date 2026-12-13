@@ -46,28 +46,47 @@ func New(cfg Config) *Middleware {
 	return &Middleware{logger: logger, logEvent: cfg.LogEvent}
 }
 
-// Handle invokes the next handler and logs its outcome.
+// Handle invokes the next handler and logs its outcome without dynamic slice
+// boxing, short-circuiting when the target log level is disabled.
 func (m *Middleware) Handle(
 	ctx context.Context,
 	eventCtx *xevent.EventContext,
 	next xevent.Next,
 ) error {
+	if m == nil || m.logger == nil {
+		return next(ctx, eventCtx)
+	}
+
 	started := time.Now()
 	err := next(ctx, eventCtx)
-	attrs := logAttrs(eventCtx, time.Since(started), m.logEvent)
+
+	level := slog.LevelInfo
 	if err != nil {
-		attrs = append(attrs, slog.Any("err", err))
-		m.logger.ErrorContext(ctx, "event handle", attrs...)
+		level = slog.LevelError
+	}
+	if !m.logger.Enabled(ctx, level) {
 		return err
 	}
-	m.logger.InfoContext(ctx, "event handle", attrs...)
-	return nil
+
+	var attrs [5]slog.Attr
+	n := fillAttrs(&attrs, eventCtx, time.Since(started), m.logEvent)
+	if err != nil {
+		attrs[n] = slog.Any("err", err)
+		n++
+	}
+	m.logger.LogAttrs(ctx, level, "event handle", attrs[:n]...)
+	return err
 }
 
-func logAttrs(eventCtx *xevent.EventContext, duration time.Duration, logEvent bool) []any {
-	attrs := []any{slog.Duration("duration", duration)}
+func fillAttrs(
+	dst *[5]slog.Attr,
+	eventCtx *xevent.EventContext,
+	duration time.Duration,
+	logEvent bool,
+) int {
+	dst[0] = slog.Duration("duration", duration)
 	if eventCtx == nil {
-		return attrs
+		return 1
 	}
 
 	eventType := ""
@@ -81,14 +100,13 @@ func logAttrs(eventCtx *xevent.EventContext, duration time.Duration, logEvent bo
 		}
 		eventID = eventCtx.Event.EventID()
 	}
-	attrs = append(attrs,
-		slog.String("event_type", eventType),
-		slog.String("event_id", eventID),
-	)
+	dst[1] = slog.String("event_type", eventType)
+	dst[2] = slog.String("event_id", eventID)
 	if logEvent {
-		attrs = append(attrs, slog.Any("event", eventCtx.Event))
+		dst[3] = slog.Any("event", eventCtx.Event)
+		return 4
 	}
-	return attrs
+	return 3
 }
 
 var _ xevent.Middleware = (*Middleware)(nil)

@@ -19,9 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
-
-	natsio "github.com/nats-io/nats.go"
+	"time"
 
 	"github.com/codesjoy/pkg/basic/xevent"
 	"github.com/codesjoy/pkg/basic/xnats"
@@ -280,18 +280,6 @@ func TestPublisherSendFallsBackToEventTypeAsSubject(t *testing.T) {
 	}
 }
 
-func TestCloneHeaderCopiesValues(t *testing.T) {
-	header := natsio.Header{}
-	header.Add("x-test", "1")
-
-	cloned := cloneHeader(header)
-	cloned.Add("x-test", "2")
-
-	if got := header.Values("x-test"); len(got) != 1 || got[0] != "1" {
-		t.Fatalf("unexpected original header values: %v", got)
-	}
-}
-
 func TestPublisherBatchSendUsesPerItemPublishWhenBatchAPIExists(t *testing.T) {
 	publisherImpl := &fakeBatchPublisher{}
 	publisher := &Publisher{
@@ -448,4 +436,76 @@ func findPublishedMessageByEventID(
 		}
 	}
 	return nil
+}
+
+func TestPublisherBatchSendBoundsConcurrency(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxSeen atomic.Int32
+	publisherImpl := &fakePublisher{
+		errFn: func(*publish.Message) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+			inFlight.Add(-1)
+			return nil
+		},
+	}
+
+	publisher := &Publisher{
+		publisher:        publisherImpl,
+		eventTypeHeader:  defaultEventTypeHeader,
+		eventIDHeader:    defaultEventIDHeader,
+		batchConcurrency: 4,
+	}
+
+	outbounds := make([]*xevent.Outbound, 24)
+	for i := range outbounds {
+		outbounds[i] = &xevent.Outbound{
+			EventType: "order.created",
+			EventID:   "evt",
+			Payload:   []byte(`{}`),
+		}
+	}
+
+	errs := publisher.BatchSend(context.Background(), outbounds)
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("errs[%d] unexpected error: %v", i, err)
+		}
+	}
+	if got := maxSeen.Load(); got > 4 {
+		t.Fatalf("expected max concurrency <= 4, got %d", got)
+	}
+}
+
+func BenchmarkNATSPublisherPublish(b *testing.B) {
+	pub := &Publisher{
+		publisher:        &noopNATSPublisher{},
+		eventTypeHeader:  defaultEventTypeHeader,
+		eventIDHeader:    defaultEventIDHeader,
+		batchConcurrency: defaultBatchConcurrency,
+	}
+	evt := &testEvent{ID: "evt_1", Name: "alice"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := pub.Publish(context.Background(), evt); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type noopNATSPublisher struct{}
+
+func (*noopNATSPublisher) Publish(
+	_ context.Context,
+	msg *publish.Message,
+) (*publish.Result, error) {
+	return &publish.Result{Subject: msg.Subject}, nil
 }

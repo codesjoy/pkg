@@ -26,25 +26,24 @@ type eventBinding struct {
 	prototypeType reflect.Type
 	newEvent      func() Event
 	handler       dispatchFunc
+	direct        func(context.Context, []byte) error
+	chain         Next
 }
 
 // Dispatcher routes subscribed event messages to typed handlers.
 // Configure it with On, Use, and SetFallback before calling Handle; those
 // configuration methods are not safe to call concurrently with Handle.
 type Dispatcher struct {
-	bindings    map[string]eventBinding
+	bindings    map[string]*eventBinding
 	fallback    FallbackHandler
 	middlewares []Middleware
-	dispatch    Next
 }
 
 // NewDispatcher creates a typed event dispatcher.
 func NewDispatcher() *Dispatcher {
-	d := &Dispatcher{
-		bindings: make(map[string]eventBinding),
+	return &Dispatcher{
+		bindings: make(map[string]*eventBinding),
 	}
-	d.dispatch = d.dispatchBoundHandler
-	return d
 }
 
 // Handle decodes one subscribed message and routes it through the dispatcher
@@ -61,7 +60,7 @@ func (d *Dispatcher) Handle(ctx context.Context, msg *Message) error {
 	}
 
 	binding := d.bindings[msg.EventType]
-	if binding.handler == nil {
+	if binding == nil || binding.handler == nil {
 		// Step 2: no typed handler — try fallback.
 		if d.fallback != nil {
 			return d.fallback(ctx, msg)
@@ -69,16 +68,20 @@ func (d *Dispatcher) Handle(ctx context.Context, msg *Message) error {
 		return ErrNoHandlers
 	}
 
-	// Step 3: decode one event before running the dispatcher middleware chain.
-	payload := cloneBytes(msg.Payload)
+	// Fast path: when no middleware is configured, decode and invoke the typed
+	// handler directly without EventContext allocation or reflection checks.
+	if len(d.middlewares) == 0 {
+		return binding.direct(ctx, msg.Payload)
+	}
+
+	// Middleware path: decode once, run the pre-compiled per-binding chain.
 	event := binding.newEvent()
-	if err := event.UnmarshalPayload(payload); err != nil {
+	if err := event.UnmarshalPayload(msg.Payload); err != nil {
 		return err
 	}
 
-	eventCtx := &EventContext{Message: msg, Event: event}
-	err := d.dispatch(ctx, eventCtx)
-	return filterDiscardErrors(err)
+	eventCtx := &EventContext{Message: msg, Event: event, orig: event}
+	return filterDiscardErrors(binding.chain(ctx, eventCtx))
 }
 
 // Use appends event middleware to the dispatcher chain.
@@ -103,24 +106,28 @@ func (d *Dispatcher) Use(middlewares ...Middleware) {
 	copy(next, d.middlewares)
 	copy(next[len(d.middlewares):], valid)
 	d.middlewares = next
-	d.dispatch = composeEventMiddleware(d.middlewares, d.dispatchBoundHandler)
+	for _, binding := range d.bindings {
+		if binding != nil && binding.handler != nil {
+			binding.chain = composeEventMiddleware(d.middlewares, binding.handler)
+		}
+	}
 }
 
 // On binds one typed handler to a dispatcher and automatically registers the
 // underlying event type. An event type can only be bound once.
 func On[T Event](d *Dispatcher, handler func(context.Context, T) error) error {
-	eventType, prototypeType, newEvent, err := bindingSpec[T]()
+	eventType, prototypeType, newTyped, err := bindingSpec[T]()
 	if err != nil {
 		return err
 	}
-	if d == nil || isNilValue(handler) {
+	if d == nil || handler == nil {
 		return ErrInvalidEventBinding
 	}
 
 	binding, exists := d.bindings[eventType]
 	// Conflict detection: reject if the same event type name was already bound
 	// to a different concrete Go type.
-	if exists {
+	if exists && binding != nil {
 		if binding.prototypeType != prototypeType {
 			return fmt.Errorf(
 				"%w: eventType=%s existing=%s new=%s",
@@ -138,16 +145,30 @@ func On[T Event](d *Dispatcher, handler func(context.Context, T) error) error {
 			)
 		}
 	} else {
-		binding = eventBinding{
+		binding = &eventBinding{
 			prototypeType: prototypeType,
-			newEvent:      newEvent,
+			newEvent: func() Event {
+				return newTyped()
+			},
 		}
 	}
 
+	binding.direct = func(ctx context.Context, payload []byte) error {
+		typed := newTyped()
+		if err := typed.UnmarshalPayload(payload); err != nil {
+			return err
+		}
+		return filterDiscardErrors(handler(ctx, typed))
+	}
+
 	// Wrap the user's typed handler in a closure that performs the
-	// Event → T type assertion before delegating.
+	// Event → T type assertion before delegating, skipping reflection when
+	// middleware left the decoded event instance untouched.
 	binding.handler = func(ctx context.Context, eventCtx *EventContext) error {
-		if eventCtx == nil || isNilValue(eventCtx.Event) {
+		if eventCtx == nil || eventCtx.Event == nil {
+			return ErrNilEvent
+		}
+		if eventCtx.Event != eventCtx.orig && isNilValue(eventCtx.Event) {
 			return ErrNilEvent
 		}
 		typed, ok := eventCtx.Event.(T)
@@ -161,6 +182,7 @@ func On[T Event](d *Dispatcher, handler func(context.Context, T) error) error {
 		}
 		return handler(ctx, typed)
 	}
+	binding.chain = composeEventMiddleware(d.middlewares, binding.handler)
 	d.bindings[eventType] = binding
 	return nil
 }
@@ -168,17 +190,6 @@ func On[T Event](d *Dispatcher, handler func(context.Context, T) error) error {
 // SetFallback registers a fallback handler for events with no registered typed handler.
 func (d *Dispatcher) SetFallback(fb FallbackHandler) {
 	d.fallback = fb
-}
-
-func (d *Dispatcher) dispatchBoundHandler(ctx context.Context, eventCtx *EventContext) error {
-	if eventCtx == nil || eventCtx.Message == nil {
-		return ErrInvalidEventBinding
-	}
-	binding := d.bindings[eventCtx.Message.EventType]
-	if binding.handler == nil {
-		return ErrNoHandlers
-	}
-	return binding.handler(ctx, eventCtx)
 }
 
 func composeEventMiddleware(middlewares []Middleware, final Next) Next {
@@ -196,13 +207,13 @@ func composeEventMiddleware(middlewares []Middleware, final Next) Next {
 // filterDiscardErrors treats any error containing an explicitly discarded
 // branch as fully discardable, including wrapped and joined errors.
 func filterDiscardErrors(err error) error {
-	if IsDiscard(err) {
+	if err != nil && IsDiscard(err) {
 		return nil
 	}
 	return err
 }
 
-func bindingSpec[T Event]() (string, reflect.Type, func() Event, error) {
+func bindingSpec[T Event]() (string, reflect.Type, func() T, error) {
 	eventType := reflect.TypeFor[T]()
 	// Enforce the generic constraint: T must be a pointer-to-struct so that
 	// reflect.New can instantiate a concrete prototype.
@@ -211,13 +222,14 @@ func bindingSpec[T Event]() (string, reflect.Type, func() Event, error) {
 		return "", nil, nil, ErrInvalidEventBinding
 	}
 
-	prototype := reflect.New(eventType.Elem()).Interface().(Event)
+	elemType := eventType.Elem()
+	prototype := reflect.New(elemType).Interface().(T)
 	derivedEventType := prototype.EventType()
 	if derivedEventType == "" {
 		return "", nil, nil, ErrEventTypeRequired
 	}
 
-	return derivedEventType, eventType, func() Event {
-		return reflect.New(eventType.Elem()).Interface().(Event)
+	return derivedEventType, eventType, func() T {
+		return reflect.New(elemType).Interface().(T)
 	}, nil
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/IBM/sarama"
 
@@ -36,14 +37,18 @@ type PublisherConfig struct {
 	Topic           string
 	EventTypeHeader string
 	EventIDHeader   string
+	// BatchConcurrency caps concurrent in-flight Produce calls in BatchSend.
+	// Values <= 0 default to 32.
+	BatchConcurrency int
 }
 
 // Publisher adapts xevent.Publisher onto xkafka.Producer.
 type Publisher struct {
-	producer        producerAPI
-	topic           string
-	eventTypeHeader string
-	eventIDHeader   string
+	producer         producerAPI
+	topic            string
+	eventTypeHeader  []byte
+	eventIDHeader    []byte
+	batchConcurrency int
 }
 
 // NewPublisher creates a Kafka-backed xevent publisher.
@@ -52,13 +57,12 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		return nil, ErrNilProducer
 	}
 
-	topic := strings.TrimSpace(cfg.Topic)
-
 	return &Publisher{
-		producer:        cfg.Producer,
-		topic:           topic,
-		eventTypeHeader: normalizeHeaderName(cfg.EventTypeHeader, defaultEventTypeHeader),
-		eventIDHeader:   normalizeHeaderName(cfg.EventIDHeader, defaultEventIDHeader),
+		producer:         cfg.Producer,
+		topic:            strings.TrimSpace(cfg.Topic),
+		eventTypeHeader:  []byte(normalizeHeaderName(cfg.EventTypeHeader, defaultEventTypeHeader)),
+		eventIDHeader:    []byte(normalizeHeaderName(cfg.EventIDHeader, defaultEventIDHeader)),
+		batchConcurrency: normalizeBatchConcurrency(cfg.BatchConcurrency),
 	}, nil
 }
 
@@ -68,12 +72,17 @@ func (p *Publisher) Publish(ctx context.Context, event xevent.Event) error {
 	if err != nil {
 		return err
 	}
-	return p.Send(ctx, outbound)
+	msg, err := p.buildMessage(outbound, false)
+	if err != nil {
+		return err
+	}
+	_, err = p.producer.Produce(ctx, msg)
+	return err
 }
 
 // Send publishes one xevent.Outbound to Kafka.
 func (p *Publisher) Send(ctx context.Context, outbound *xevent.Outbound) error {
-	msg, err := p.buildMessage(outbound)
+	msg, err := p.buildMessage(outbound, true)
 	if err != nil {
 		return err
 	}
@@ -90,27 +99,62 @@ func (p *Publisher) BatchSend(ctx context.Context, outbounds []*xevent.Outbound)
 	}
 
 	errs := make([]error, len(outbounds))
-
-	var wg sync.WaitGroup
+	type batchItem struct {
+		index int
+		msg   *produce.Message
+	}
+	work := make([]batchItem, 0, len(outbounds))
 	for i, outbound := range outbounds {
-		msg, err := p.buildMessage(outbound)
+		msg, err := p.buildMessage(outbound, true)
 		if err != nil {
 			errs[i] = err
 			continue
 		}
-
-		wg.Add(1)
-		go func(index int, prepared *produce.Message) {
-			defer wg.Done()
-			_, errs[index] = p.producer.Produce(ctx, prepared)
-		}(i, msg)
+		work = append(work, batchItem{index: i, msg: msg})
 	}
 
+	if len(work) == 0 {
+		return errs
+	}
+	if len(work) == 1 {
+		_, errs[work[0].index] = p.producer.Produce(ctx, work[0].msg)
+		return errs
+	}
+
+	workers := p.maxBatchConcurrency()
+	if workers > len(work) {
+		workers = len(work)
+	}
+
+	var next atomic.Int64
+	runWorker := func() {
+		for {
+			pos := int(next.Add(1) - 1)
+			if pos >= len(work) {
+				return
+			}
+			item := work[pos]
+			_, errs[item.index] = p.producer.Produce(ctx, item.msg)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for w := 0; w < workers-1; w++ {
+		go func() {
+			defer wg.Done()
+			runWorker()
+		}()
+	}
+	runWorker()
 	wg.Wait()
 	return errs
 }
 
-func (p *Publisher) buildMessage(outbound *xevent.Outbound) (*produce.Message, error) {
+func (p *Publisher) buildMessage(
+	outbound *xevent.Outbound,
+	copyPayload bool,
+) (*produce.Message, error) {
 	if p == nil || p.producer == nil {
 		return nil, ErrNilProducer
 	}
@@ -122,28 +166,46 @@ func (p *Publisher) buildMessage(outbound *xevent.Outbound) (*produce.Message, e
 	}
 
 	topic := p.topic
-	if outboundTopic := strings.TrimSpace(outbound.Topic); outboundTopic != "" {
-		topic = outboundTopic
+	if outbound.Topic != "" {
+		if outboundTopic := strings.TrimSpace(outbound.Topic); outboundTopic != "" {
+			topic = outboundTopic
+		}
 	}
 	if topic == "" {
 		return nil, ErrTopicRequired
 	}
 
+	payload := outbound.Payload
+	if copyPayload {
+		payload = cloneBytes(payload)
+	}
+
+	var headers []sarama.RecordHeader
+	if eventID := outbound.EventID; eventID != "" {
+		headers = []sarama.RecordHeader{
+			{Key: p.eventTypeHeader, Value: []byte(outbound.EventType)},
+			{Key: p.eventIDHeader, Value: []byte(eventID)},
+		}
+	} else {
+		headers = []sarama.RecordHeader{
+			{Key: p.eventTypeHeader, Value: []byte(outbound.EventType)},
+		}
+	}
+
 	msg := &produce.Message{
-		Topic: topic,
-		Value: cloneBytes(outbound.Payload),
-		Headers: []sarama.RecordHeader{
-			{Key: []byte(p.eventTypeHeader), Value: []byte(outbound.EventType)},
-		},
+		Topic:   topic,
+		Value:   payload,
+		Headers: headers,
 	}
 	if partitionKey := outbound.PartitionKey; partitionKey != "" {
 		msg.Key = []byte(partitionKey)
 	}
-	if eventID := outbound.EventID; eventID != "" {
-		msg.Headers = append(msg.Headers, sarama.RecordHeader{
-			Key:   []byte(p.eventIDHeader),
-			Value: []byte(eventID),
-		})
-	}
 	return msg, nil
+}
+
+func (p *Publisher) maxBatchConcurrency() int {
+	if p.batchConcurrency > 0 {
+		return p.batchConcurrency
+	}
+	return defaultBatchConcurrency
 }

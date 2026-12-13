@@ -15,6 +15,7 @@
 package outboxgorm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -51,18 +52,28 @@ type GORMStoreConfig struct {
 	Dialect GORMStoreDialect
 	// SessionFromContext optionally extracts a per-request GORM session from ctx.
 	SessionFromContext func(context.Context) *gorm.DB
+	// DisablePartitionOrder skips per-partition head-of-line blocking during
+	// Claim so all due records can be claimed concurrently regardless of
+	// PartitionKey.
+	DisablePartitionOrder bool
 }
 
 // GORMStore persists relay outbox records through the shared store.
 type GORMStore struct {
-	db                 *gorm.DB
-	store              *shared.GORMStore
-	tableName          string
-	dialect            GORMStoreDialect
-	sessionFromContext func(context.Context) *gorm.DB
+	db                    *gorm.DB
+	store                 *shared.GORMStore
+	tableName             string
+	dialect               GORMStoreDialect
+	sessionFromContext    func(context.Context) *gorm.DB
+	disablePartitionOrder bool
 }
 
-var _ outbox.Store = (*GORMStore)(nil)
+var (
+	_ outbox.Store            = (*GORMStore)(nil)
+	_ outbox.BatchAppender    = (*GORMStore)(nil)
+	_ outbox.BatchSentMarker  = (*GORMStore)(nil)
+	_ outbox.BatchSentDeleter = (*GORMStore)(nil)
+)
 
 // NewGORMStore creates a default GORM-backed outbox store. If no dialect is
 // explicitly configured, it is auto-detected from the GORM Dialector.
@@ -82,21 +93,23 @@ func NewGORMStore(cfg GORMStoreConfig) (*GORMStore, error) {
 	}
 
 	store, err := shared.NewGORMStore(shared.GORMStoreConfig{
-		DB:                 cfg.DB,
-		TableName:          tableName,
-		Dialect:            shared.Dialect(dialect),
-		SessionFromContext: cfg.SessionFromContext,
+		DB:                    cfg.DB,
+		TableName:             tableName,
+		Dialect:               shared.Dialect(dialect),
+		SessionFromContext:    cfg.SessionFromContext,
+		DisablePartitionOrder: cfg.DisablePartitionOrder,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	return &GORMStore{
-		db:                 cfg.DB,
-		store:              store,
-		tableName:          tableName,
-		dialect:            dialect,
-		sessionFromContext: cfg.SessionFromContext,
+		db:                    cfg.DB,
+		store:                 store,
+		tableName:             tableName,
+		dialect:               dialect,
+		sessionFromContext:    cfg.SessionFromContext,
+		disablePartitionOrder: cfg.DisablePartitionOrder,
 	}, nil
 }
 
@@ -107,6 +120,15 @@ func (s *GORMStore) Append(ctx context.Context, record *outbox.Record) error {
 		return err
 	}
 	return store.AppendRelay(ctx, record)
+}
+
+// AppendBatch inserts multiple outbox records in a single multi-row INSERT.
+func (s *GORMStore) AppendBatch(ctx context.Context, records []*outbox.Record) error {
+	store, err := s.sharedStore()
+	if err != nil {
+		return err
+	}
+	return store.AppendRelayBatch(ctx, records)
 }
 
 // Claim reserves one batch of eligible records ordered by available time then id.
@@ -125,6 +147,47 @@ func (s *GORMStore) MarkSent(ctx context.Context, req outbox.MarkSentRequest) er
 		return err
 	}
 	return store.MarkRelaySent(ctx, req)
+}
+
+// MarkSentBatch marks multiple claimed records as sent in a single primary-key UPDATE.
+func (s *GORMStore) MarkSentBatch(
+	ctx context.Context,
+	ids []uint64,
+	req outbox.MarkSentRequest,
+) error {
+	store, err := s.sharedStore()
+	if err != nil {
+		return err
+	}
+	return store.MarkRelaySentBatch(ctx, ids, req)
+}
+
+// DeleteSentBatch deletes multiple claimed records upon successful delivery in
+// a single primary-key DELETE statement.
+func (s *GORMStore) DeleteSentBatch(
+	ctx context.Context,
+	ids []uint64,
+	req outbox.MarkSentRequest,
+) error {
+	store, err := s.sharedStore()
+	if err != nil {
+		return err
+	}
+	return store.DeleteRelaySentBatch(ctx, ids, req)
+}
+
+// DeleteBefore deletes up to limit already-sent relay rows whose sent_at is
+// older than cutoff, intended for periodic retention tasks.
+func (s *GORMStore) DeleteBefore(
+	ctx context.Context,
+	cutoff time.Time,
+	limit int,
+) (int64, error) {
+	store, err := s.sharedStore()
+	if err != nil {
+		return 0, err
+	}
+	return store.DeleteRelaySentBefore(ctx, cutoff, limit)
 }
 
 // Retry requeues one claimed record for a later attempt.
@@ -241,10 +304,7 @@ func normalizeContext(ctx context.Context) context.Context {
 
 // cloneBytes returns a shallow-independent copy of src.
 func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
-	}
-	return append([]byte(nil), src...)
+	return bytes.Clone(src)
 }
 
 // cloneRecord returns a deep copy of the record via a round-trip through the
@@ -280,10 +340,11 @@ func (s *GORMStore) sharedStore() (*shared.GORMStore, error) {
 		return nil, errors.New("xevent outbox gorm db is nil")
 	}
 	store, err := shared.NewGORMStore(shared.GORMStoreConfig{
-		DB:                 s.db,
-		TableName:          s.tableName,
-		Dialect:            shared.Dialect(s.dialect),
-		SessionFromContext: s.sessionFromContext,
+		DB:                    s.db,
+		TableName:             s.tableName,
+		Dialect:               shared.Dialect(s.dialect),
+		SessionFromContext:    s.sessionFromContext,
+		DisablePartitionOrder: s.disablePartitionOrder,
 	})
 	if err != nil {
 		return nil, err

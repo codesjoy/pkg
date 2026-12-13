@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/codesjoy/pkg/basic/xevent/outbox/debezium"
@@ -30,15 +32,22 @@ import (
 // ErrUnsupportedDialect indicates the configured SQL dialect is not supported.
 var ErrUnsupportedDialect = errors.New("xevent outbox shared gorm dialect is unsupported")
 
+const (
+	minClaimScanBatchSize = 64
+	maxClaimScanBatchSize = 1024
+	maxBlockedFilterKeys  = 512
+	claimCandidateBuffer  = 32
+)
+
 // Dialect selects the SQL strategy used by GORMStore.
 type Dialect string
 
 const (
 	// DialectStandard uses portable SQL without dialect-specific locking.
 	DialectStandard Dialect = "standard"
-	// DialectMySQL uses MySQL-specific claim SQL with FOR UPDATE SKIP LOCKED.
+	// DialectMySQL uses MySQL-specific primary-key FOR UPDATE SKIP LOCKED.
 	DialectMySQL Dialect = "mysql"
-	// DialectPostgres uses PostgreSQL-specific claim SQL with RETURNING.
+	// DialectPostgres uses PostgreSQL-specific primary-key SKIP LOCKED with RETURNING.
 	DialectPostgres Dialect = "postgres"
 )
 
@@ -52,14 +61,46 @@ type GORMStoreConfig struct {
 	Dialect Dialect
 	// SessionFromContext optionally extracts a per-request GORM session from ctx.
 	SessionFromContext func(context.Context) *gorm.DB
+	// DisablePartitionOrder skips per-partition head-of-line blocking during
+	// Claim so all due records can be claimed concurrently regardless of
+	// PartitionKey. Leave false (default) to preserve strict per-partition ordering.
+	DisablePartitionOrder bool
+}
+
+type compiledSQL struct {
+	scanFirstPageSQL      string
+	scanNextPageSQL       string
+	scanNextPageSkipSQL   string
+	claimPostgresByIDsSQL string
+	lockMySQLByIDsSQL     string
+	updateMySQLLockedSQL  string
+	updateStandardSQL     string
+	selectStandardSQL     string
+
+	markSentSQL        string
+	markSentBatchSQL   string
+	deleteSentBatchSQL string
+	retrySQL           string
+	failSQL            string
+	countRelayByIDSQL  string
+	countRelayByIDsSQL string
+
+	deleteCDCBeforeMySQL      string
+	deleteCDCBeforeSubquery   string
+	deleteRelayBeforeMySQL    string
+	deleteRelayBeforeSubquery string
 }
 
 // GORMStore persists shared outbox rows through GORM.
 type GORMStore struct {
-	db                 *gorm.DB
-	tableName          string
-	dialect            Dialect
-	sessionFromContext func(context.Context) *gorm.DB
+	db                    *gorm.DB
+	tableName             string
+	dialect               Dialect
+	sessionFromContext    func(context.Context) *gorm.DB
+	disablePartitionOrder bool
+
+	sqlOnce sync.Once
+	sql     compiledSQL
 }
 
 // CutoverRequest controls one relay backlog cutover run.
@@ -68,6 +109,14 @@ type CutoverRequest struct {
 	Now time.Time
 	// BatchSize limits how many records are migrated in one transaction.
 	BatchSize int
+}
+
+type claimScanRow struct {
+	ID           uint64     `gorm:"column:id"`
+	PartitionKey string     `gorm:"column:partition_key"`
+	Status       string     `gorm:"column:status"`
+	AvailableAt  time.Time  `gorm:"column:available_at"`
+	ClaimUntil   *time.Time `gorm:"column:claim_until"`
 }
 
 // NewGORMStore creates a configured shared GORM-backed outbox store.
@@ -87,10 +136,11 @@ func NewGORMStore(cfg GORMStoreConfig) (*GORMStore, error) {
 	}
 
 	return &GORMStore{
-		db:                 cfg.DB,
-		tableName:          tableName,
-		dialect:            dialect,
-		sessionFromContext: cfg.SessionFromContext,
+		db:                    cfg.DB,
+		tableName:             tableName,
+		dialect:               dialect,
+		sessionFromContext:    cfg.SessionFromContext,
+		disablePartitionOrder: cfg.DisablePartitionOrder,
 	}, nil
 }
 
@@ -106,12 +156,43 @@ func (s *GORMStore) AppendRelay(ctx context.Context, record *outbox.Record) erro
 	if err := s.session(ctx).Table(s.tableName).Create(&stored).Error; err != nil {
 		return err
 	}
-	*record = DBRecordToRelayRecord(stored)
+	*record = ownedDBRecordToRelayRecord(stored)
+	return nil
+}
+
+// AppendRelayBatch inserts multiple relay outbox rows in a single multi-row
+// INSERT statement and updates each input record in place.
+func (s *GORMStore) AppendRelayBatch(ctx context.Context, records []*outbox.Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	for _, record := range records {
+		if record == nil {
+			return errors.New("xevent outbox record is nil")
+		}
+	}
+	ctx = NormalizeContext(ctx)
+
+	now := time.Now().UTC()
+	stored := make([]DBRecord, len(records))
+	for i, record := range records {
+		stored[i] = RelayRecordToDBRecord(*record, now)
+	}
+	if err := s.session(ctx).Table(s.tableName).Create(&stored).Error; err != nil {
+		return err
+	}
+	for i, record := range records {
+		if i < len(stored) {
+			*record = ownedDBRecordToRelayRecord(stored[i])
+		}
+	}
 	return nil
 }
 
 // ClaimRelay reserves one batch of eligible relay records ordered by
-// available_at then id, using the dialect-appropriate locking strategy.
+// available_at then id. Partition-level head-of-line filtering runs in Go over
+// a lightweight lock-free metadata scan so database queries stay flat and
+// primary-key driven, avoiding idle transactions and analytical SQL.
 func (s *GORMStore) ClaimRelay(
 	ctx context.Context,
 	req outbox.ClaimRequest,
@@ -123,21 +204,42 @@ func (s *GORMStore) ClaimRelay(
 		return nil, err
 	}
 
+	session := s.session(ctx)
+	claimUntil := req.Now.Add(req.ClaimTTL).UTC()
+
 	var claimed []DBRecord
-	claim := s.relayClaimer()
-	err = s.session(ctx).Transaction(func(tx *gorm.DB) error {
-		claimUntil := req.Now.Add(req.ClaimTTL).UTC()
-		var claimErr error
-		claimed, claimErr = claim(tx, req, claimUntil)
-		return claimErr
-	})
-	if err != nil {
+	switch s.dialect {
+	case DialectPostgres:
+		// Single atomic UPDATE ... RETURNING without explicit BEGIN/COMMIT wrapper.
+		claimed, err = s.claimRelayPostgres(session, req, claimUntil)
+	case DialectMySQL:
+		ids, scanErr := s.selectCandidateIDs(session, req)
+		if scanErr != nil || len(ids) == 0 {
+			return nil, scanErr
+		}
+		err = session.Transaction(func(tx *gorm.DB) error {
+			var claimErr error
+			claimed, claimErr = s.claimByIDsMySQL(tx, ids, req, claimUntil)
+			return claimErr
+		})
+	default:
+		ids, scanErr := s.selectCandidateIDs(session, req)
+		if scanErr != nil || len(ids) == 0 {
+			return nil, scanErr
+		}
+		err = session.Transaction(func(tx *gorm.DB) error {
+			var claimErr error
+			claimed, claimErr = s.claimSelectedRelayRecords(tx, ids, req, claimUntil)
+			return claimErr
+		})
+	}
+	if err != nil || len(claimed) == 0 {
 		return nil, err
 	}
 
-	records := make([]outbox.Record, 0, len(claimed))
-	for _, record := range claimed {
-		records = append(records, DBRecordToRelayRecord(record))
+	records := make([]outbox.Record, len(claimed))
+	for i := range claimed {
+		records[i] = ownedDBRecordToRelayRecord(claimed[i])
 	}
 	return records, nil
 }
@@ -188,14 +290,105 @@ func (s *GORMStore) MarkRelaySent(ctx context.Context, req outbox.MarkSentReques
 		return err
 	}
 
-	return s.updateClaimedRelay(ctx, req.ID, req.Owner, map[string]any{
-		"status":      outbox.StatusSent,
-		"last_error":  "",
-		"claim_owner": "",
-		"claim_until": nil,
-		"sent_at":     req.SentAt,
-		"updated_at":  req.Now,
-	})
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	return s.execSingleClaimedTransition(
+		session,
+		req.ID,
+		stmts.markSentSQL,
+		req.SentAt,
+		req.Now,
+		req.ID,
+		req.Owner,
+	)
+}
+
+// MarkRelaySentBatch marks multiple claimed relay records as sent in a single
+// primary-key SQL statement.
+func (s *GORMStore) MarkRelaySentBatch(
+	ctx context.Context,
+	ids []uint64,
+	req outbox.MarkSentRequest,
+) error {
+	ctx = NormalizeContext(ctx)
+
+	req, err := normalizeRelayMarkSentRequest(req)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if len(ids) == 1 {
+		req.ID = ids[0]
+		return s.MarkRelaySent(ctx, req)
+	}
+
+	uniqueIDs := deduplicateIDs(ids)
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	result := session.Exec(stmts.markSentBatchSQL, req.SentAt, req.Now, uniqueIDs, req.Owner)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != int64(len(uniqueIDs)) {
+		return s.diagnoseBatchOwnershipMismatch(session, stmts, uniqueIDs)
+	}
+	return nil
+}
+
+// DeleteRelaySentBatch deletes claimed relay records upon successful send in a
+// single primary-key DELETE statement, eliminating post-send table bloat.
+func (s *GORMStore) DeleteRelaySentBatch(
+	ctx context.Context,
+	ids []uint64,
+	req outbox.MarkSentRequest,
+) error {
+	ctx = NormalizeContext(ctx)
+
+	req, err := normalizeRelayMarkSentRequest(req)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	uniqueIDs := deduplicateIDs(ids)
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	result := session.Exec(stmts.deleteSentBatchSQL, uniqueIDs, req.Owner)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != int64(len(uniqueIDs)) {
+		return s.diagnoseBatchOwnershipMismatch(session, stmts, uniqueIDs)
+	}
+	return nil
+}
+
+// DeleteRelaySentBefore deletes up to limit already-sent relay rows whose
+// sent_at timestamp is older than cutoff using a single SQL DELETE statement.
+func (s *GORMStore) DeleteRelaySentBefore(
+	ctx context.Context,
+	cutoff time.Time,
+	limit int,
+) (int64, error) {
+	ctx = NormalizeContext(ctx)
+	if limit <= 0 {
+		return 0, errors.New("xevent outbox relay delete limit must be > 0")
+	}
+
+	cutoff = cutoff.UTC()
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	sqlText := stmts.deleteRelayBeforeSubquery
+	if s.dialect == DialectMySQL {
+		sqlText = stmts.deleteRelayBeforeMySQL
+	}
+
+	result := session.Exec(sqlText, cutoff, limit)
+	return result.RowsAffected, result.Error
 }
 
 // RetryRelay requeues one claimed relay record for a later attempt.
@@ -207,15 +400,18 @@ func (s *GORMStore) RetryRelay(ctx context.Context, req outbox.RetryRequest) err
 		return err
 	}
 
-	return s.updateClaimedRelay(ctx, req.ID, req.Owner, map[string]any{
-		"status":       outbox.StatusPending,
-		"available_at": req.NextAvailableAt,
-		"last_error":   req.LastError,
-		"claim_owner":  "",
-		"claim_until":  nil,
-		"sent_at":      nil,
-		"updated_at":   req.Now,
-	})
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	return s.execSingleClaimedTransition(
+		session,
+		req.ID,
+		stmts.retrySQL,
+		req.NextAvailableAt,
+		req.LastError,
+		req.Now,
+		req.ID,
+		req.Owner,
+	)
 }
 
 // MarkRelayFailed marks one claimed relay record as permanently failed.
@@ -227,13 +423,17 @@ func (s *GORMStore) MarkRelayFailed(ctx context.Context, req outbox.FailRequest)
 		return err
 	}
 
-	return s.updateClaimedRelay(ctx, req.ID, req.Owner, map[string]any{
-		"status":      outbox.StatusFailed,
-		"last_error":  req.LastError,
-		"claim_owner": "",
-		"claim_until": nil,
-		"updated_at":  req.Now,
-	})
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	return s.execSingleClaimedTransition(
+		session,
+		req.ID,
+		stmts.failSQL,
+		req.LastError,
+		req.Now,
+		req.ID,
+		req.Owner,
+	)
 }
 
 // AppendDebezium inserts one CDC outbox row and updates record with the
@@ -251,12 +451,45 @@ func (s *GORMStore) AppendDebezium(ctx context.Context, record *debezium.Record)
 	if err := s.session(ctx).Table(s.tableName).Create(&stored).Error; err != nil {
 		return err
 	}
-	*record = DBRecordToDebeziumRecord(stored)
+	*record = ownedDBRecordToDebeziumRecord(stored)
+	return nil
+}
+
+// AppendDebeziumBatch inserts multiple CDC outbox rows in a single multi-row
+// INSERT statement and updates each input record in place.
+func (s *GORMStore) AppendDebeziumBatch(ctx context.Context, records []*debezium.Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	for _, record := range records {
+		if record == nil {
+			return errors.New("xevent outbox debezium record is nil")
+		}
+	}
+	ctx = NormalizeContext(ctx)
+
+	now := time.Now().UTC()
+	stored := make([]DBRecord, len(records))
+	for i, record := range records {
+		converted, err := DebeziumRecordToDBRecord(*record, now)
+		if err != nil {
+			return err
+		}
+		stored[i] = converted
+	}
+	if err := s.session(ctx).Table(s.tableName).Create(&stored).Error; err != nil {
+		return err
+	}
+	for i, record := range records {
+		if i < len(stored) {
+			*record = ownedDBRecordToDebeziumRecord(stored[i])
+		}
+	}
 	return nil
 }
 
 // DeleteDebeziumBefore deletes up to limit CDC rows whose created_at is older
-// than cutoff, returning the number of rows deleted.
+// than cutoff using a single SQL statement, returning the number of rows deleted.
 func (s *GORMStore) DeleteDebeziumBefore(
 	ctx context.Context,
 	cutoff time.Time,
@@ -268,37 +501,20 @@ func (s *GORMStore) DeleteDebeziumBefore(
 	}
 
 	cutoff = cutoff.UTC()
-	var deleted int64
-	err := s.session(ctx).Transaction(func(tx *gorm.DB) error {
-		var ids []uint64
-		if err := tx.Table(s.tableName).
-			Model(&DBRecord{}).
-			Where("mode = ? AND created_at < ?", ModeCDC, cutoff).
-			Order("created_at ASC").
-			Order("id ASC").
-			Limit(limit).
-			Pluck("id", &ids).Error; err != nil {
-			return err
-		}
-		if len(ids) == 0 {
-			return nil
-		}
+	session := s.session(ctx)
+	stmts := s.statements(session)
+	sqlText := stmts.deleteCDCBeforeSubquery
+	if s.dialect == DialectMySQL {
+		sqlText = stmts.deleteCDCBeforeMySQL
+	}
 
-		result := tx.Table(s.tableName).
-			Where("mode = ? AND id IN ?", ModeCDC, ids).
-			Delete(&DBRecord{})
-		if result.Error != nil {
-			return result.Error
-		}
-		deleted = result.RowsAffected
-		return nil
-	})
-	return deleted, err
+	result := session.Exec(sqlText, cutoff, limit)
+	return result.RowsAffected, result.Error
 }
 
 // CutoverRelayBacklog migrates eligible relay rows to CDC rows in batches,
-// marking each source relay row as handed off. It returns the total number of
-// rows migrated.
+// marking each source relay row as handed off using bulk INSERT and bulk UPDATE
+// statements per batch. It returns the total number of rows migrated.
 func (s *GORMStore) CutoverRelayBacklog(ctx context.Context, req CutoverRequest) (int64, error) {
 	ctx = NormalizeContext(ctx)
 	req, err := normalizeCutoverRequest(req)
@@ -320,39 +536,40 @@ func (s *GORMStore) CutoverRelayBacklog(ctx context.Context, req CutoverRequest)
 			}
 			candidatesFound = true
 
-			for _, candidate := range candidates {
-				cdcRecord, err := PrepareCutoverDebeziumRecord(candidate, req.Now)
-				if err != nil {
-					return err
+			cdcRecords := make([]DBRecord, len(candidates))
+			candidateIDs := make([]uint64, len(candidates))
+			for i, candidate := range candidates {
+				cdcRecord, prepErr := PrepareCutoverDebeziumRecord(candidate, req.Now)
+				if prepErr != nil {
+					return prepErr
 				}
-
-				result := tx.Table(s.tableName).
-					Clauses(clause.OnConflict{
-						Columns:   []clause.Column{{Name: "handoff_from_id"}},
-						DoNothing: true,
-					}).
-					Create(&cdcRecord)
-				if result.Error != nil {
-					return result.Error
-				}
-				movedThisBatch += result.RowsAffected
-
-				if err := tx.Table(s.tableName).
-					Where("id = ? AND mode = ? AND status IN ?", candidate.ID, ModeRelay, []string{
-						string(outbox.StatusPending),
-						string(outbox.StatusSending),
-						relayStatusHandedOff,
-					}).
-					Updates(map[string]any{
-						"status":      relayStatusHandedOff,
-						"claim_owner": "",
-						"claim_until": nil,
-						"updated_at":  req.Now,
-					}).Error; err != nil {
-					return err
-				}
+				cdcRecords[i] = cdcRecord
+				candidateIDs[i] = candidate.ID
 			}
-			return nil
+
+			result := tx.Table(s.tableName).
+				Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "handoff_from_id"}},
+					DoNothing: true,
+				}).
+				Create(&cdcRecords)
+			if result.Error != nil {
+				return result.Error
+			}
+			movedThisBatch += result.RowsAffected
+
+			return tx.Table(s.tableName).
+				Where("id IN ? AND mode = ? AND status IN ?", candidateIDs, ModeRelay, []string{
+					string(outbox.StatusPending),
+					string(outbox.StatusSending),
+					relayStatusHandedOff,
+				}).
+				Updates(map[string]any{
+					"status":      relayStatusHandedOff,
+					"claim_owner": "",
+					"claim_until": nil,
+					"updated_at":  req.Now,
+				}).Error
 		})
 		if err != nil {
 			return total, err
@@ -402,261 +619,226 @@ func DetectDialect(db *gorm.DB) Dialect {
 	}
 }
 
-// relayClaimerFunc is the signature for dialect-specific relay claim implementations.
-type relayClaimerFunc func(*gorm.DB, outbox.ClaimRequest, time.Time) ([]DBRecord, error)
-
-// relayClaimer returns the dialect-appropriate claim function.
-func (s *GORMStore) relayClaimer() relayClaimerFunc {
-	switch s.dialect {
-	case DialectPostgres:
-		return s.claimRelayPostgres
-	case DialectMySQL:
-		return s.claimRelayMySQL
-	default:
-		return s.claimRelayStandard
-	}
-}
-
-// claimRelayStandard claims relay records using portable SQL with a two-step
-// select-then-update strategy.
-func (s *GORMStore) claimRelayStandard(
-	tx *gorm.DB,
+// selectCandidateIDs performs a lightweight, lock-free metadata index scan and
+// filters per-partition head-of-line eligibility in Go memory.
+// It returns up to req.Limit + claimCandidateBuffer partition-head IDs so
+// SKIP LOCKED still fills req.Limit when a few rows are concurrently locked.
+func (s *GORMStore) selectCandidateIDs(
+	db *gorm.DB,
 	req outbox.ClaimRequest,
-	claimUntil time.Time,
-) ([]DBRecord, error) {
-	tableName := s.quotedTable(tx)
-	sqlText := fmt.Sprintf(
-		`SELECT records.*
-FROM %s AS records
-WHERE %s
-  AND NOT EXISTS (
-    SELECT 1
-    FROM %s AS earlier
-    WHERE earlier.mode = ?
-      AND earlier.partition_key = records.partition_key
-      AND earlier.status IN (?, ?)
-      AND (
-        earlier.available_at < records.available_at OR
-        (earlier.available_at = records.available_at AND earlier.id < records.id)
-      )
-  )
-ORDER BY records.available_at ASC, records.id ASC
-LIMIT ?`,
-		tableName,
-		relayClaimEligibilitySQLForAlias("records"),
-		tableName,
-	)
-
-	candidates, err := s.selectClaimCandidates(
-		tx,
-		sqlText,
-		ModeRelay,
-		outbox.StatusPending,
-		req.Now,
-		outbox.StatusSending,
-		req.Now,
-		req.Now,
-		ModeRelay,
-		outbox.StatusPending,
-		outbox.StatusSending,
-		req.Limit,
-	)
-	if err != nil || len(candidates) == 0 {
-		return candidates, err
+) ([]uint64, error) {
+	stmts := s.statements(db)
+	scanLimit := min(max(req.Limit*4, minClaimScanBatchSize), maxClaimScanBatchSize)
+	targetCandidates := req.Limit + claimCandidateBuffer
+	if s.dialect == DialectStandard {
+		targetCandidates = req.Limit
 	}
 
-	return s.claimSelectedRelayRecords(tx, recordIDs(candidates), req, claimUntil)
+	candidateIDs := make([]uint64, 0, min(targetCandidates, scanLimit))
+	var blockedPartitions map[string]struct{}
+	if !s.disablePartitionOrder {
+		blockedPartitions = make(map[string]struct{}, scanLimit)
+	}
+
+	rows := make([]claimScanRow, 0, scanLimit)
+	if err := db.Raw(stmts.scanFirstPageSQL, req.Now, scanLimit).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	candidateIDs = s.collectEligibleIDs(
+		rows,
+		req.Now,
+		targetCandidates,
+		blockedPartitions,
+		candidateIDs,
+	)
+
+	// Only paginate when hot-partition backlog consumed the full page before
+	// we gathered enough distinct eligible partition heads.
+	for len(rows) == scanLimit && len(candidateIDs) < req.Limit {
+		last := rows[len(rows)-1]
+		rows = rows[:0]
+
+		var err error
+		if !s.disablePartitionOrder &&
+			len(blockedPartitions) > 0 &&
+			len(blockedPartitions) <= maxBlockedFilterKeys {
+			blockedSlice := make([]string, 0, len(blockedPartitions))
+			for key := range blockedPartitions {
+				blockedSlice = append(blockedSlice, key)
+			}
+			err = db.Raw(
+				stmts.scanNextPageSkipSQL,
+				req.Now,
+				last.AvailableAt,
+				last.AvailableAt,
+				last.ID,
+				blockedSlice,
+				scanLimit,
+			).Scan(&rows).Error
+		} else {
+			err = db.Raw(
+				stmts.scanNextPageSQL,
+				req.Now,
+				last.AvailableAt,
+				last.AvailableAt,
+				last.ID,
+				scanLimit,
+			).Scan(&rows).Error
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		candidateIDs = s.collectEligibleIDs(
+			rows,
+			req.Now,
+			targetCandidates,
+			blockedPartitions,
+			candidateIDs,
+		)
+	}
+
+	return candidateIDs, nil
 }
 
-// claimRelayMySQL claims relay records using MySQL-specific FOR UPDATE SKIP
-// LOCKED with window-function-based candidate selection.
+func (s *GORMStore) collectEligibleIDs(
+	rows []claimScanRow,
+	now time.Time,
+	maxCandidates int,
+	blockedPartitions map[string]struct{},
+	dst []uint64,
+) []uint64 {
+	for _, row := range rows {
+		if !s.disablePartitionOrder && row.PartitionKey != "" {
+			if _, blocked := blockedPartitions[row.PartitionKey]; blocked {
+				continue
+			}
+			// Record the earliest unfinished row seen for this partition key.
+			// If it is currently active-sending, all subsequent pending rows in
+			// this partition remain blocked in memory.
+			blockedPartitions[row.PartitionKey] = struct{}{}
+		}
+
+		if !isScanRowClaimEligible(row, now) {
+			continue
+		}
+
+		dst = append(dst, row.ID)
+		if len(dst) >= maxCandidates {
+			break
+		}
+	}
+	return dst
+}
+
+func isScanRowClaimEligible(row claimScanRow, now time.Time) bool {
+	switch row.Status {
+	case string(outbox.StatusPending):
+		return !row.AvailableAt.After(now)
+	case string(outbox.StatusSending):
+		if row.AvailableAt.After(now) {
+			return false
+		}
+		if row.ClaimUntil == nil {
+			return true
+		}
+		return !row.ClaimUntil.After(now)
+	default:
+		return false
+	}
+}
+
+// claimRelayMySQL selects candidate IDs in Go and claims them via primary-key
+// FOR UPDATE SKIP LOCKED + primary-key UPDATE without re-selecting payloads.
 func (s *GORMStore) claimRelayMySQL(
 	tx *gorm.DB,
 	req outbox.ClaimRequest,
 	claimUntil time.Time,
 ) ([]DBRecord, error) {
-	tableName := s.quotedTable(tx)
-	sqlText := fmt.Sprintf(
-		`SELECT records.*
-FROM %s AS records
-JOIN (
-  SELECT ranked.id
-  FROM (
-    SELECT unfinished.id,
-      ROW_NUMBER() OVER (
-        PARTITION BY unfinished.partition_key
-        ORDER BY unfinished.available_at ASC, unfinished.id ASC
-      ) AS partition_rank
-    FROM (
-      SELECT pending.partition_key, pending.id, pending.available_at
-      FROM (
-        SELECT records.partition_key, records.id, records.available_at,
-          ROW_NUMBER() OVER (
-            PARTITION BY records.partition_key
-            ORDER BY records.available_at ASC, records.id ASC
-          ) AS status_rank
-        FROM %s AS records
-        WHERE records.mode = ? AND records.status = ?
-      ) AS pending
-      WHERE pending.status_rank = 1
-      UNION ALL
-      SELECT sending.partition_key, sending.id, sending.available_at
-      FROM (
-        SELECT records.partition_key, records.id, records.available_at,
-          ROW_NUMBER() OVER (
-            PARTITION BY records.partition_key
-            ORDER BY records.available_at ASC, records.id ASC
-          ) AS status_rank
-        FROM %s AS records
-        WHERE records.mode = ? AND records.status = ?
-      ) AS sending
-      WHERE sending.status_rank = 1
-    ) AS unfinished
-  ) AS ranked
-  WHERE ranked.partition_rank = 1
-) AS candidates ON candidates.id = records.id
-WHERE %s
-ORDER BY records.available_at ASC, records.id ASC
-LIMIT ?
-FOR UPDATE SKIP LOCKED`,
-		tableName,
-		tableName,
-		tableName,
-		relayClaimEligibilitySQLForAlias("records"),
-	)
+	ids, err := s.selectCandidateIDs(tx, req)
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	return s.claimByIDsMySQL(tx, ids, req, claimUntil)
+}
 
-	candidates, err := s.selectClaimCandidates(
-		tx,
-		sqlText,
-		ModeRelay,
-		outbox.StatusPending,
-		ModeRelay,
-		outbox.StatusSending,
-		ModeRelay,
-		outbox.StatusPending,
-		req.Now,
-		outbox.StatusSending,
+func (s *GORMStore) claimByIDsMySQL(
+	tx *gorm.DB,
+	ids []uint64,
+	req outbox.ClaimRequest,
+	claimUntil time.Time,
+) ([]DBRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	stmts := s.statements(tx)
+	locked := make([]DBRecord, 0, min(len(ids), req.Limit))
+	if err := tx.Raw(
+		stmts.lockMySQLByIDsSQL,
+		ids,
 		req.Now,
 		req.Now,
 		req.Limit,
-	)
-	if err != nil || len(candidates) == 0 {
-		return candidates, err
+	).Scan(&locked).Error; err != nil {
+		return nil, err
+	}
+	if len(locked) == 0 {
+		return nil, nil
 	}
 
-	return s.claimSelectedRelayRecords(tx, recordIDs(candidates), req, claimUntil)
+	lockedIDs := recordIDs(locked)
+	if err := tx.Exec(
+		stmts.updateMySQLLockedSQL,
+		req.Owner,
+		claimUntil,
+		req.Now,
+		lockedIDs,
+	).Error; err != nil {
+		return nil, err
+	}
+
+	for i := range locked {
+		locked[i].Status = string(outbox.StatusSending)
+		locked[i].ClaimOwner = req.Owner
+		untilCopy := claimUntil
+		locked[i].ClaimUntil = &untilCopy
+		locked[i].Attempts++
+		locked[i].UpdatedAt = req.Now
+	}
+	return locked, nil
 }
 
-// claimRelayPostgres claims relay records using a single PostgreSQL UPDATE ...
-// FROM CTE with FOR UPDATE SKIP LOCKED and RETURNING.
+// claimRelayPostgres selects candidate IDs in Go and atomically locks, updates,
+// and returns up to req.Limit rows by primary key in a single SQL statement.
 func (s *GORMStore) claimRelayPostgres(
 	tx *gorm.DB,
 	req outbox.ClaimRequest,
 	claimUntil time.Time,
 ) ([]DBRecord, error) {
-	tableName := s.quotedTable(tx)
-	pendingStatus := string(outbox.StatusPending)
-	sendingStatus := string(outbox.StatusSending)
-	sqlText := fmt.Sprintf(
-		`WITH distinct_partitions AS (
-  SELECT partition_key
-  FROM %s
-  WHERE mode = '%s' AND status = '%s'
-  UNION
-  SELECT partition_key
-  FROM %s
-  WHERE mode = '%s' AND status = '%s'
-),
-earliest_pending AS (
-  SELECT dp.partition_key, pending.id, pending.available_at
-  FROM distinct_partitions AS dp
-  LEFT JOIN LATERAL (
-    SELECT records.id, records.available_at
-    FROM %s AS records
-    WHERE records.mode = '%s'
-      AND records.partition_key = dp.partition_key
-      AND records.status = '%s'
-    ORDER BY records.available_at ASC, records.id ASC
-    LIMIT 1
-  ) AS pending ON TRUE
-),
-earliest_sending AS (
-  SELECT dp.partition_key, sending.id, sending.available_at
-  FROM distinct_partitions AS dp
-  LEFT JOIN LATERAL (
-    SELECT records.id, records.available_at
-    FROM %s AS records
-    WHERE records.mode = '%s'
-      AND records.partition_key = dp.partition_key
-      AND records.status = '%s'
-    ORDER BY records.available_at ASC, records.id ASC
-    LIMIT 1
-  ) AS sending ON TRUE
-),
-earliest_unfinished AS (
-  SELECT pending.partition_key,
-    CASE
-      WHEN pending.id IS NULL THEN sending.id
-      WHEN sending.id IS NULL THEN pending.id
-      WHEN pending.available_at < sending.available_at THEN pending.id
-      WHEN pending.available_at > sending.available_at THEN sending.id
-      WHEN pending.id < sending.id THEN pending.id
-      ELSE sending.id
-    END AS id
-  FROM earliest_pending AS pending
-  JOIN earliest_sending AS sending
-    ON sending.partition_key = pending.partition_key
-  WHERE pending.id IS NOT NULL OR sending.id IS NOT NULL
-),
-candidates AS (
-  SELECT records.id
-  FROM earliest_unfinished AS eu
-  JOIN %s AS records ON records.id = eu.id
-  WHERE %s
-  ORDER BY records.available_at ASC, records.id ASC
-  LIMIT ?
-  FOR UPDATE OF records SKIP LOCKED
-)
-UPDATE %s AS records
-SET status = ?,
-    claim_owner = ?,
-    claim_until = ?,
-    attempts = records.attempts + 1,
-    updated_at = ?
-FROM candidates
-WHERE records.id = candidates.id
-RETURNING records.*`,
-		tableName,
-		ModeRelay,
-		pendingStatus,
-		tableName,
-		ModeRelay,
-		sendingStatus,
-		tableName,
-		ModeRelay,
-		pendingStatus,
-		tableName,
-		ModeRelay,
-		sendingStatus,
-		tableName,
-		relayClaimEligibilityLiteralSQL("records"),
-		tableName,
-	)
+	ids, err := s.selectCandidateIDs(tx, req)
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
 
-	claimed := make([]DBRecord, 0, req.Limit)
+	stmts := s.statements(tx)
+	claimed := make([]DBRecord, 0, min(len(ids), req.Limit))
 	if err := tx.Raw(
-		sqlText,
-		req.Now,
-		req.Now,
-		req.Now,
-		req.Limit,
-		outbox.StatusSending,
+		stmts.claimPostgresByIDsSQL,
 		req.Owner,
 		claimUntil,
 		req.Now,
+		ids,
+		req.Now,
+		req.Now,
+		req.Limit,
 	).Scan(&claimed).Error; err != nil {
 		return nil, err
 	}
+
+	slices.SortFunc(claimed, compareDBRecordOrder)
 	return claimed, nil
 }
 
@@ -673,8 +855,8 @@ func (s *GORMStore) selectClaimCandidates(
 	return candidates, nil
 }
 
-// claimSelectedRelayRecords performs an optimistic UPDATE on the given IDs,
-// returning only those rows whose status and owner match after the update.
+// claimSelectedRelayRecords performs an optimistic primary-key UPDATE on the
+// given IDs, returning only those rows whose status and owner match afterward.
 func (s *GORMStore) claimSelectedRelayRecords(
 	tx *gorm.DB,
 	ids []uint64,
@@ -684,17 +866,20 @@ func (s *GORMStore) claimSelectedRelayRecords(
 	if len(ids) == 0 {
 		return nil, nil
 	}
+	if len(ids) > req.Limit {
+		ids = ids[:req.Limit]
+	}
 
-	result := tx.Table(s.tableName).
-		Where("mode = ? AND id IN ?", ModeRelay, ids).
-		Where(relayClaimEligibilitySQL(), ModeRelay, outbox.StatusPending, req.Now, outbox.StatusSending, req.Now, req.Now).
-		Updates(map[string]any{
-			"status":      outbox.StatusSending,
-			"claim_owner": req.Owner,
-			"claim_until": claimUntil,
-			"attempts":    gorm.Expr("attempts + ?", 1),
-			"updated_at":  req.Now,
-		})
+	stmts := s.statements(tx)
+	result := tx.Exec(
+		stmts.updateStandardSQL,
+		req.Owner,
+		claimUntil,
+		req.Now,
+		ids,
+		req.Now,
+		req.Now,
+	)
 	if result.Error != nil {
 		return nil, result.Error
 	}
@@ -703,39 +888,26 @@ func (s *GORMStore) claimSelectedRelayRecords(
 	}
 
 	claimed := make([]DBRecord, 0, len(ids))
-	if err := tx.Table(s.tableName).
-		Where("mode = ? AND id IN ?", ModeRelay, ids).
-		Where("status = ? AND claim_owner = ?", outbox.StatusSending, req.Owner).
-		Order("available_at ASC").
-		Order("id ASC").
-		Find(&claimed).Error; err != nil {
+	if err := tx.Raw(stmts.selectStandardSQL, ids, req.Owner).Scan(&claimed).Error; err != nil {
 		return nil, err
 	}
 	return claimed, nil
 }
 
-// updateClaimedRelay applies column updates to one claimed relay record,
-// distinguishing between not-found and not-owned errors.
-func (s *GORMStore) updateClaimedRelay(
-	ctx context.Context,
+func (s *GORMStore) execSingleClaimedTransition(
+	session *gorm.DB,
 	id uint64,
-	owner string,
-	updates map[string]any,
+	sqlText string,
+	args ...any,
 ) error {
-	session := s.session(ctx)
-	result := session.
-		Table(s.tableName).
-		Where("mode = ? AND id = ? AND status = ? AND claim_owner = ?", ModeRelay, id, outbox.StatusSending, owner).
-		Updates(updates)
+	result := session.Exec(sqlText, args...)
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
+		stmts := s.statements(session)
 		var count int64
-		if err := session.Table(s.tableName).
-			Where("mode = ? AND id = ?", ModeRelay, id).
-			Count(&count).
-			Error; err != nil {
+		if err := session.Raw(stmts.countRelayByIDSQL, id).Scan(&count).Error; err != nil {
 			return err
 		}
 		if count == 0 {
@@ -744,6 +916,21 @@ func (s *GORMStore) updateClaimedRelay(
 		return outbox.ErrClaimNotOwned
 	}
 	return nil
+}
+
+func (s *GORMStore) diagnoseBatchOwnershipMismatch(
+	session *gorm.DB,
+	stmts *compiledSQL,
+	uniqueIDs []uint64,
+) error {
+	var count int64
+	if err := session.Raw(stmts.countRelayByIDsSQL, uniqueIDs).Scan(&count).Error; err != nil {
+		return err
+	}
+	if count < int64(len(uniqueIDs)) {
+		return outbox.ErrRecordNotFound
+	}
+	return outbox.ErrClaimNotOwned
 }
 
 // selectCutoverCandidates fetches up to BatchSize relay records that are
@@ -764,40 +951,186 @@ status = ? AND (claim_until IS NULL OR claim_until <= ?)
 	return candidates, err
 }
 
-// relayClaimEligibilitySQL returns the parameterised eligibility WHERE clause
-// without a table alias.
-func relayClaimEligibilitySQL() string {
-	return relayClaimEligibilitySQLForAlias("")
+func (s *GORMStore) statements(db *gorm.DB) *compiledSQL {
+	s.sqlOnce.Do(func() {
+		s.sql = buildCompiledSQL(s.quotedTable(db))
+	})
+	return &s.sql
 }
 
-// relayClaimEligibilityLiteralSQL returns the eligibility WHERE clause with
-// literal status values instead of placeholders.
-func relayClaimEligibilityLiteralSQL(alias string) string {
-	prefix := ""
-	if alias != "" {
-		prefix = alias + "."
-	}
+func buildCompiledSQL(tbl string) compiledSQL {
+	const (
+		relayLit   = string(ModeRelay)
+		cdcLit     = string(ModeCDC)
+		pendingLit = string(outbox.StatusPending)
+		sendingLit = string(outbox.StatusSending)
+		sentLit    = string(outbox.StatusSent)
+		failedLit  = string(outbox.StatusFailed)
+	)
 
-	return prefix + `mode = '` + string(ModeRelay) + `' AND ((
-` + prefix + `status = '` + string(outbox.StatusPending) + `' AND ` + prefix + `available_at <= ?
-) OR (
-` + prefix + `status = '` + string(outbox.StatusSending) + `' AND ` + prefix + `available_at <= ? AND (` + prefix + `claim_until IS NULL OR ` + prefix + `claim_until <= ?)
-))`
+	eligibility := fmt.Sprintf(
+		"mode = '%s' AND available_at <= ? AND (status = '%s' OR (status = '%s' AND (claim_until IS NULL OR claim_until <= ?)))",
+		relayLit,
+		pendingLit,
+		sendingLit,
+	)
+
+	return compiledSQL{
+		scanFirstPageSQL: fmt.Sprintf(
+			"SELECT id, partition_key, status, available_at, claim_until FROM %s WHERE mode = '%s' AND status IN ('%s', '%s') AND available_at <= ? ORDER BY available_at ASC, id ASC LIMIT ?",
+			tbl,
+			relayLit,
+			pendingLit,
+			sendingLit,
+		),
+		scanNextPageSQL: fmt.Sprintf(
+			"SELECT id, partition_key, status, available_at, claim_until FROM %s WHERE mode = '%s' AND status IN ('%s', '%s') AND available_at <= ? AND (available_at > ? OR (available_at = ? AND id > ?)) ORDER BY available_at ASC, id ASC LIMIT ?",
+			tbl,
+			relayLit,
+			pendingLit,
+			sendingLit,
+		),
+		scanNextPageSkipSQL: fmt.Sprintf(
+			"SELECT id, partition_key, status, available_at, claim_until FROM %s WHERE mode = '%s' AND status IN ('%s', '%s') AND available_at <= ? AND (available_at > ? OR (available_at = ? AND id > ?)) AND partition_key NOT IN ? ORDER BY available_at ASC, id ASC LIMIT ?",
+			tbl,
+			relayLit,
+			pendingLit,
+			sendingLit,
+		),
+
+		claimPostgresByIDsSQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', claim_owner = ?, claim_until = ?, attempts = attempts + 1, updated_at = ? WHERE id IN (SELECT id FROM %s WHERE id IN ? AND %s ORDER BY available_at ASC, id ASC LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING *",
+			tbl,
+			sendingLit,
+			tbl,
+			eligibility,
+		),
+		lockMySQLByIDsSQL: fmt.Sprintf(
+			"SELECT * FROM %s WHERE id IN ? AND %s ORDER BY available_at ASC, id ASC LIMIT ? FOR UPDATE SKIP LOCKED",
+			tbl,
+			eligibility,
+		),
+		updateMySQLLockedSQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', claim_owner = ?, claim_until = ?, attempts = attempts + 1, updated_at = ? WHERE id IN ?",
+			tbl,
+			sendingLit,
+		),
+		updateStandardSQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', claim_owner = ?, claim_until = ?, attempts = attempts + 1, updated_at = ? WHERE id IN ? AND %s",
+			tbl,
+			sendingLit,
+			eligibility,
+		),
+		selectStandardSQL: fmt.Sprintf(
+			"SELECT * FROM %s WHERE id IN ? AND mode = '%s' AND status = '%s' AND claim_owner = ? ORDER BY available_at ASC, id ASC",
+			tbl,
+			relayLit,
+			sendingLit,
+		),
+
+		markSentSQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', last_error = '', claim_owner = '', claim_until = NULL, sent_at = ?, updated_at = ? WHERE id = ? AND mode = '%s' AND status = '%s' AND claim_owner = ?",
+			tbl,
+			sentLit,
+			relayLit,
+			sendingLit,
+		),
+		markSentBatchSQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', last_error = '', claim_owner = '', claim_until = NULL, sent_at = ?, updated_at = ? WHERE id IN ? AND mode = '%s' AND status = '%s' AND claim_owner = ?",
+			tbl,
+			sentLit,
+			relayLit,
+			sendingLit,
+		),
+		deleteSentBatchSQL: fmt.Sprintf(
+			"DELETE FROM %s WHERE id IN ? AND mode = '%s' AND status = '%s' AND claim_owner = ?",
+			tbl,
+			relayLit,
+			sendingLit,
+		),
+		retrySQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', available_at = ?, last_error = ?, claim_owner = '', claim_until = NULL, sent_at = NULL, updated_at = ? WHERE id = ? AND mode = '%s' AND status = '%s' AND claim_owner = ?",
+			tbl,
+			pendingLit,
+			relayLit,
+			sendingLit,
+		),
+		failSQL: fmt.Sprintf(
+			"UPDATE %s SET status = '%s', last_error = ?, claim_owner = '', claim_until = NULL, updated_at = ? WHERE id = ? AND mode = '%s' AND status = '%s' AND claim_owner = ?",
+			tbl,
+			failedLit,
+			relayLit,
+			sendingLit,
+		),
+		countRelayByIDSQL: fmt.Sprintf(
+			"SELECT COUNT(*) FROM %s WHERE id = ? AND mode = '%s'",
+			tbl,
+			relayLit,
+		),
+		countRelayByIDsSQL: fmt.Sprintf(
+			"SELECT COUNT(*) FROM %s WHERE id IN ? AND mode = '%s'",
+			tbl,
+			relayLit,
+		),
+
+		deleteCDCBeforeMySQL: fmt.Sprintf(
+			"DELETE FROM %s WHERE mode = '%s' AND created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?",
+			tbl,
+			cdcLit,
+		),
+		deleteCDCBeforeSubquery: fmt.Sprintf(
+			"DELETE FROM %s WHERE id IN (SELECT id FROM %s WHERE mode = '%s' AND created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?)",
+			tbl,
+			tbl,
+			cdcLit,
+		),
+		deleteRelayBeforeMySQL: fmt.Sprintf(
+			"DELETE FROM %s WHERE mode = '%s' AND status = '%s' AND sent_at < ? ORDER BY sent_at ASC, id ASC LIMIT ?",
+			tbl,
+			relayLit,
+			sentLit,
+		),
+		deleteRelayBeforeSubquery: fmt.Sprintf(
+			"DELETE FROM %s WHERE id IN (SELECT id FROM %s WHERE mode = '%s' AND status = '%s' AND sent_at < ? ORDER BY sent_at ASC, id ASC LIMIT ?)",
+			tbl,
+			tbl,
+			relayLit,
+			sentLit,
+		),
+	}
 }
 
-// relayClaimEligibilitySQLForAlias returns the parameterised eligibility WHERE
-// clause qualified by the given alias.
-func relayClaimEligibilitySQLForAlias(alias string) string {
-	prefix := ""
-	if alias != "" {
-		prefix = alias + "."
+func compareDBRecordOrder(left, right DBRecord) int {
+	if !left.AvailableAt.Equal(right.AvailableAt) {
+		if left.AvailableAt.Before(right.AvailableAt) {
+			return -1
+		}
+		return 1
 	}
+	switch {
+	case left.ID < right.ID:
+		return -1
+	case left.ID > right.ID:
+		return 1
+	default:
+		return 0
+	}
+}
 
-	return prefix + `mode = ? AND ((
-` + prefix + `status = ? AND ` + prefix + `available_at <= ?
-) OR (
-` + prefix + `status = ? AND ` + prefix + `available_at <= ? AND (` + prefix + `claim_until IS NULL OR ` + prefix + `claim_until <= ?)
-))`
+func deduplicateIDs(ids []uint64) []uint64 {
+	if len(ids) <= 1 {
+		return ids
+	}
+	seen := make(map[uint64]struct{}, len(ids))
+	unique := make([]uint64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique
 }
 
 // normalizeRelayClaimRequest validates required fields and defaults Now to the
@@ -895,8 +1228,15 @@ func recordIDs(records []DBRecord) []uint64 {
 
 // quotedTable returns the dialect-quoted table name suitable for raw SQL.
 func (s *GORMStore) quotedTable(tx *gorm.DB) string {
+	if tx == nil || tx.Dialector == nil {
+		return s.tableName
+	}
 	stmt := &gorm.Statement{DB: tx}
-	return stmt.Quote(s.tableName)
+	quoted := stmt.Quote(s.tableName)
+	if quoted == "" {
+		return s.tableName
+	}
+	return quoted
 }
 
 // session returns a GORM session for the given context, preferring

@@ -115,6 +115,83 @@ func TestNewUsesDefaultLoggerWhenNil(t *testing.T) {
 	}
 }
 
+func TestMiddlewareShortCircuitsWhenLevelDisabled(t *testing.T) {
+	handler := &disabledHandler{}
+	called := false
+	err := New(Config{Logger: slog.New(handler), LogEvent: true}).Handle(
+		context.Background(),
+		&xevent.EventContext{Event: &testEvent{}},
+		func(context.Context, *xevent.EventContext) error {
+			called = true
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("Handle returned error: %v", err)
+	}
+	if !called {
+		t.Fatal("expected next to be called")
+	}
+	if handler.handled != 0 {
+		t.Fatalf("expected disabled handler not to receive records, got %d", handler.handled)
+	}
+}
+
+func BenchmarkLoggerMiddlewareEnabled(b *testing.B) {
+	mw := New(Config{Logger: slog.New(&noopHandler{enabled: true})})
+	eventCtx := &xevent.EventContext{
+		Message: &xevent.Message{EventType: "order.created"},
+		Event:   &testEvent{},
+	}
+	next := func(context.Context, *xevent.EventContext) error { return nil }
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := mw.Handle(context.Background(), eventCtx, next); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLoggerMiddlewareDisabled(b *testing.B) {
+	mw := New(Config{Logger: slog.New(&noopHandler{enabled: false})})
+	eventCtx := &xevent.EventContext{
+		Message: &xevent.Message{EventType: "order.created"},
+		Event:   &testEvent{},
+	}
+	next := func(context.Context, *xevent.EventContext) error { return nil }
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := mw.Handle(context.Background(), eventCtx, next); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type disabledHandler struct {
+	handled int
+}
+
+func (*disabledHandler) Enabled(context.Context, slog.Level) bool { return false }
+func (h *disabledHandler) Handle(context.Context, slog.Record) error {
+	h.handled++
+	return nil
+}
+func (h *disabledHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *disabledHandler) WithGroup(string) slog.Handler      { return h }
+
+type noopHandler struct {
+	enabled bool
+}
+
+func (h *noopHandler) Enabled(context.Context, slog.Level) bool { return h.enabled }
+func (*noopHandler) Handle(context.Context, slog.Record) error  { return nil }
+func (h *noopHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *noopHandler) WithGroup(string) slog.Handler            { return h }
+
 type capturedRecord struct {
 	level   slog.Level
 	message string

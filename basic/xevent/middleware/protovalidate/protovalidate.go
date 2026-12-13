@@ -69,17 +69,10 @@ func (m *Middleware) Handle(
 	if !ok {
 		return next(ctx, eventCtx)
 	}
-	if message == nil || isNilMessage(message) {
-		return xevent.ErrNilEvent
-	}
 	if err := m.validator.Validate(message); err != nil {
 		return xevent.Discard(fmt.Errorf("%w: %w", ErrValidation, err))
 	}
 	return next(ctx, eventCtx)
-}
-
-func isNilMessage(message proto.Message) bool {
-	return isNilMessageValue(message)
 }
 
 func isNilMessageValue(message any) bool {

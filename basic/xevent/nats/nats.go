@@ -16,10 +16,9 @@
 package nats
 
 import (
+	"bytes"
 	"errors"
 	"strings"
-
-	natsio "github.com/nats-io/nats.go"
 )
 
 var (
@@ -32,8 +31,9 @@ var (
 )
 
 const (
-	defaultEventTypeHeader = "x-event-type"
-	defaultEventIDHeader   = "x-event-id"
+	defaultEventTypeHeader  = "x-event-type"
+	defaultEventIDHeader    = "x-event-id"
+	defaultBatchConcurrency = 32
 )
 
 func normalizeHeaderName(name string, defaultValue string) string {
@@ -44,21 +44,13 @@ func normalizeHeaderName(name string, defaultValue string) string {
 	return trimmed
 }
 
-func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
+func normalizeBatchConcurrency(n int) int {
+	if n <= 0 {
+		return defaultBatchConcurrency
 	}
-	return append([]byte(nil), src...)
+	return n
 }
 
-func cloneHeader(header natsio.Header) natsio.Header {
-	if header == nil {
-		return nil
-	}
-
-	cloned := make(natsio.Header, len(header))
-	for key, values := range header {
-		cloned[key] = append([]string(nil), values...)
-	}
-	return cloned
+func cloneBytes(src []byte) []byte {
+	return bytes.Clone(src)
 }

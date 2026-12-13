@@ -15,6 +15,7 @@
 package debezium
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -58,6 +59,12 @@ type Store interface {
 	Append(context.Context, *Record) error
 }
 
+// BatchAppender is an optional Store extension that persists multiple CDC
+// outbox rows in a single storage operation.
+type BatchAppender interface {
+	AppendBatch(ctx context.Context, records []*Record) error
+}
+
 // AppendOptions configures Debezium outbox appends.
 type AppendOptions struct {
 	// Topic provides a fallback topic when the outbound does not carry one.
@@ -81,7 +88,7 @@ func AppendEvent(
 		return nil, err
 	}
 
-	record, err := NewRecord(outbound, opts)
+	record, err := newRecord(outbound, opts, false)
 	if err != nil {
 		return nil, err
 	}
@@ -92,8 +99,55 @@ func AppendEvent(
 	return record, nil
 }
 
+// AppendEvents encodes multiple xevent.Event values and appends them into a
+// Debezium outbox store, using BatchAppender when implemented.
+func AppendEvents(
+	ctx context.Context,
+	store Store,
+	opts AppendOptions,
+	events ...xevent.Event,
+) ([]*Record, error) {
+	if store == nil {
+		return nil, errors.New("xevent outbox debezium store is nil")
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+
+	records := make([]*Record, len(events))
+	for i, event := range events {
+		outbound, err := xevent.Encode(event)
+		if err != nil {
+			return nil, err
+		}
+		record, err := newRecord(outbound, opts, false)
+		if err != nil {
+			return nil, err
+		}
+		records[i] = record
+	}
+
+	if batchStore, ok := store.(BatchAppender); ok {
+		if err := batchStore.AppendBatch(ctx, records); err != nil {
+			return nil, err
+		}
+		return records, nil
+	}
+
+	for _, record := range records {
+		if err := store.Append(ctx, record); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
 // NewRecord converts one outbound payload into an append-only Debezium row.
 func NewRecord(outbound *xevent.Outbound, opts AppendOptions) (*Record, error) {
+	return newRecord(outbound, opts, true)
+}
+
+func newRecord(outbound *xevent.Outbound, opts AppendOptions, copyPayload bool) (*Record, error) {
 	if outbound == nil {
 		return nil, xevent.ErrNilOutbound
 	}
@@ -109,13 +163,18 @@ func NewRecord(outbound *xevent.Outbound, opts AppendOptions) (*Record, error) {
 		return nil, ErrTopicRequired
 	}
 
+	payload := outbound.Payload
+	if copyPayload {
+		payload = cloneBytes(payload)
+	}
+
 	return &Record{
 		ID:           uuid.NewString(),
 		Topic:        topic,
 		PartitionKey: outbound.PartitionKey,
 		EventType:    outbound.EventType,
 		EventID:      outbound.EventID,
-		Payload:      cloneBytes(outbound.Payload),
+		Payload:      payload,
 	}, nil
 }
 
@@ -147,8 +206,5 @@ func cloneRecord(record Record) Record {
 
 // cloneBytes returns a shallow-independent copy of src.
 func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
-	}
-	return append([]byte(nil), src...)
+	return bytes.Clone(src)
 }

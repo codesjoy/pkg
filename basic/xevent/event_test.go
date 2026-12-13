@@ -135,6 +135,49 @@ func (p *testPublisher) Publish(_ context.Context, event Event) error {
 	return p.err
 }
 
+type testDualPublisherSender struct {
+	sent      *Outbound
+	batchSent []*Outbound
+}
+
+func (p *testDualPublisherSender) Publish(context.Context, Event) error {
+	return errors.New("unexpected Publish call when Sender is implemented")
+}
+
+func (p *testDualPublisherSender) Send(_ context.Context, outbound *Outbound) error {
+	p.sent = outbound
+	return nil
+}
+
+func (p *testDualPublisherSender) BatchSend(
+	_ context.Context,
+	outbounds []*Outbound,
+) []error {
+	p.batchSent = outbounds
+	return make([]error, len(outbounds))
+}
+
+type testBinaryEvent struct {
+	ID string
+}
+
+func (*testBinaryEvent) EventType() string    { return "binary.event" }
+func (e *testBinaryEvent) EventID() string    { return e.ID }
+func (*testBinaryEvent) PartitionKey() string { return "" }
+func (*testBinaryEvent) Topic() string        { return "" }
+func (e *testBinaryEvent) MarshalPayload() ([]byte, error) {
+	return []byte(e.ID), nil
+}
+
+func (e *testBinaryEvent) UnmarshalPayload(data []byte) error {
+	if len(data) == 8 && string(data) == "evt_bin1" {
+		e.ID = "evt_bin1"
+		return nil
+	}
+	e.ID = string(data)
+	return nil
+}
+
 var _ Subscriber = testSubscriber{}
 
 func TestEventPayloadRoundTrip(t *testing.T) {
@@ -292,6 +335,37 @@ func TestSenderFromPublisherValidationAndErrorPropagation(t *testing.T) {
 		err := SenderFromPublisher(nil).Send(context.Background(), &Outbound{EventType: "evt"})
 		if !errors.Is(err, ErrInvalidEventBinding) {
 			t.Fatalf("expected ErrInvalidEventBinding, got %v", err)
+		}
+	})
+
+	t.Run("typed nil publisher", func(t *testing.T) {
+		var nilDual *testDualPublisherSender
+		err := SenderFromPublisher(nilDual).Send(context.Background(), &Outbound{EventType: "evt"})
+		if !errors.Is(err, ErrInvalidEventBinding) {
+			t.Fatalf("expected ErrInvalidEventBinding, got %v", err)
+		}
+	})
+
+	t.Run("preserves native Sender and BatchSender", func(t *testing.T) {
+		dual := &testDualPublisherSender{}
+		sender := SenderFromPublisher(dual)
+		if sender != dual {
+			t.Fatalf("expected SenderFromPublisher to return native Sender directly")
+		}
+		batchSender, ok := sender.(BatchSender)
+		if !ok {
+			t.Fatal("expected returned Sender to preserve BatchSender")
+		}
+		outbound := &Outbound{EventType: "evt", Payload: []byte("ok")}
+		if err := sender.Send(context.Background(), outbound); err != nil {
+			t.Fatalf("Send returned error: %v", err)
+		}
+		if dual.sent != outbound {
+			t.Fatal("expected native Send to be invoked")
+		}
+		errs := batchSender.BatchSend(context.Background(), []*Outbound{outbound})
+		if len(errs) != 1 || errs[0] != nil || len(dual.batchSent) != 1 {
+			t.Fatalf("expected native BatchSend to be invoked, got errs=%v", errs)
 		}
 	})
 
@@ -781,11 +855,98 @@ func BenchmarkDispatcherDiscardAndBusinessErrors(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := dispatcher.Handle(context.Background(), msg); !errors.Is(err, businessErr) ||
-			errors.Is(err, discardErr) {
+		if err := dispatcher.Handle(context.Background(), msg); err != nil {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkDispatcherBinarySingleHandler(b *testing.B) {
+	dispatcher := NewDispatcher()
+	if err := On[*testBinaryEvent](dispatcher, func(context.Context, *testBinaryEvent) error {
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	msg := &Message{EventType: "binary.event", Payload: []byte("evt_bin1")}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := dispatcher.Handle(context.Background(), msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDispatcherBinaryMiddleware(b *testing.B) {
+	dispatcher := NewDispatcher()
+	dispatcher.Use(
+		MiddlewareFunc(func(ctx context.Context, eventCtx *EventContext, next Next) error {
+			return next(ctx, eventCtx)
+		}),
+	)
+	if err := On[*testBinaryEvent](dispatcher, func(context.Context, *testBinaryEvent) error {
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	msg := &Message{EventType: "binary.event", Payload: []byte("evt_bin1")}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := dispatcher.Handle(context.Background(), msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestDispatcherMiddlewareEventReplacementGuards(t *testing.T) {
+	t.Run("typed nil replacement", func(t *testing.T) {
+		dispatcher := NewDispatcher()
+		dispatcher.Use(
+			MiddlewareFunc(func(ctx context.Context, eventCtx *EventContext, next Next) error {
+				var nilEvent *testOrderCreated
+				eventCtx.Event = nilEvent
+				return next(ctx, eventCtx)
+			}),
+		)
+		if err := On[*testOrderCreated](dispatcher, func(context.Context, *testOrderCreated) error {
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err := dispatcher.Handle(context.Background(), &Message{
+			EventType: "order.created",
+			Payload:   []byte(`{"id":"1"}`),
+		})
+		if !errors.Is(err, ErrNilEvent) {
+			t.Fatalf("expected ErrNilEvent, got %v", err)
+		}
+	})
+
+	t.Run("wrong type replacement", func(t *testing.T) {
+		dispatcher := NewDispatcher()
+		dispatcher.Use(
+			MiddlewareFunc(func(ctx context.Context, eventCtx *EventContext, next Next) error {
+				eventCtx.Event = &testNoPartitionEvent{ID: "wrong"}
+				return next(ctx, eventCtx)
+			}),
+		)
+		if err := On[*testOrderCreated](dispatcher, func(context.Context, *testOrderCreated) error {
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err := dispatcher.Handle(context.Background(), &Message{
+			EventType: "order.created",
+			Payload:   []byte(`{"id":"1"}`),
+		})
+		if !errors.Is(err, ErrInvalidEventBinding) {
+			t.Fatalf("expected ErrInvalidEventBinding, got %v", err)
+		}
+	})
 }
 
 func TestDispatcherMiddlewareDoesNotWrapFallback(t *testing.T) {

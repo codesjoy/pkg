@@ -36,13 +36,14 @@ import (
 
 ## Database Support
 
-- PostgreSQL: uses a PostgreSQL-specific claim path with `LATERAL`, `FOR UPDATE
-  SKIP LOCKED`, and `RETURNING`
-- MySQL: uses a MySQL-specific claim path with `ROW_NUMBER() OVER (...)` and
-  `FOR UPDATE SKIP LOCKED`
-- Other dialects: fall back to the `standard` SQL strategy; this path is
-  functionally supported but the README does not promise the same lock behavior
-  or performance characteristics as the PostgreSQL and MySQL paths
+- PostgreSQL: uses a lightweight lock-free metadata scan with Go-side partition
+  scheduling followed by a primary-key `FOR UPDATE SKIP LOCKED` + `RETURNING`
+  claim query
+- MySQL: uses the same lightweight metadata scan with Go-side partition
+  scheduling followed by a primary-key `FOR UPDATE SKIP LOCKED` + primary-key
+  `UPDATE`
+- Other dialects: fall back to the `standard` optimistic primary-key claim
+  strategy; this path is functionally supported without row-level `SKIP LOCKED`
 
 `NewGORMStore` auto-detects the dialect from `db.Name()` when
 `GORMStoreConfig.Dialect` is empty. You can override it explicitly with:
@@ -135,6 +136,10 @@ CREATE INDEX idx_xevent_outbox_pending_partition_available_id
 CREATE INDEX idx_xevent_outbox_sending_partition_available_id
   ON xevent_outbox_records (partition_key, available_at, id)
   WHERE mode = 'relay' AND status = 'sending';
+
+CREATE INDEX idx_xevent_outbox_relay_unfinished_available_id
+  ON xevent_outbox_records (available_at, id)
+  WHERE mode = 'relay' AND status IN ('pending', 'sending');
 ```
 
 ### Reviewed MySQL Migration
@@ -142,6 +147,9 @@ CREATE INDEX idx_xevent_outbox_sending_partition_available_id
 ```sql
 CREATE INDEX idx_xevent_outbox_mode_status_partition_available_id
   ON xevent_outbox_records (mode, status, partition_key, available_at, id);
+
+CREATE INDEX idx_xevent_outbox_mode_status_available_id
+  ON xevent_outbox_records (mode, status, available_at, id);
 ```
 
 Relay code reads only rows with `mode = 'relay'`; cdc rows live in the same

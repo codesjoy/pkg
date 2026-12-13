@@ -33,3 +33,7 @@ CREATE INDEX idx_xevent_outbox_pending_partition_available_id
 CREATE INDEX idx_xevent_outbox_sending_partition_available_id
   ON xevent_outbox_records (partition_key, available_at, id)
   WHERE mode = 'relay' AND status = 'sending';
+
+CREATE INDEX idx_xevent_outbox_relay_unfinished_available_id
+  ON xevent_outbox_records (available_at, id)
+  WHERE mode = 'relay' AND status IN ('pending', 'sending');

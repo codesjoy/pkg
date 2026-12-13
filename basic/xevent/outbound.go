@@ -57,6 +57,19 @@ func Encode(event Event) (*Outbound, error) {
 		return nil, ErrNilEvent
 	}
 
+	if wrapped, ok := event.(*outboundEvent); ok {
+		if wrapped.eventType == "" {
+			return nil, ErrEventTypeRequired
+		}
+		return &Outbound{
+			EventType:    wrapped.eventType,
+			EventID:      wrapped.eventID,
+			PartitionKey: wrapped.partitionKey,
+			Payload:      cloneBytes(wrapped.payload),
+			Topic:        wrapped.topic,
+		}, nil
+	}
+
 	eventType := event.EventType()
 	if eventType == "" {
 		return nil, ErrEventTypeRequired
@@ -79,7 +92,16 @@ func Encode(event Event) (*Outbound, error) {
 }
 
 // SenderFromPublisher adapts an Event publisher into an outbound sender.
+// If p already implements Sender (and optionally BatchSender), it is returned
+// directly without wrapping so batch capabilities and zero-adapter fast paths
+// are preserved.
 func SenderFromPublisher(p Publisher) Sender {
+	if isNilValue(p) {
+		return publisherSender{}
+	}
+	if sender, ok := p.(Sender); ok {
+		return sender
+	}
 	return publisherSender{publisher: p}
 }
 

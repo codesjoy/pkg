@@ -44,7 +44,7 @@ type Subscriber struct {
 	mu        sync.Mutex
 	started   bool
 	closed    bool
-	closeOnce sync.Once
+	closeDone bool
 	closeErr  error
 }
 
@@ -114,14 +114,15 @@ func (s *Subscriber) Close() error {
 	}
 
 	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 
-	s.closeOnce.Do(func() {
+	s.closed = true
+	if !s.closeDone {
+		s.closeDone = true
 		if s.consumer != nil {
 			s.closeErr = s.consumer.Close()
 		}
-	})
+	}
 
 	return s.closeErr
 }

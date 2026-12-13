@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/IBM/sarama"
 
@@ -121,14 +123,19 @@ func TestNewPublisherValidate(t *testing.T) {
 	}
 }
 
+func newTestPublisher(producer producerAPI, topic string) *Publisher {
+	return &Publisher{
+		producer:         producer,
+		topic:            topic,
+		eventTypeHeader:  []byte(defaultEventTypeHeader),
+		eventIDHeader:    []byte(defaultEventIDHeader),
+		batchConcurrency: defaultBatchConcurrency,
+	}
+}
+
 func TestPublisherPublishMapsEventToKafkaMessage(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	err := publisher.Publish(context.Background(), &testEvent{
 		ID:   "evt_1",
@@ -163,12 +170,7 @@ func TestPublisherPublishMapsEventToKafkaMessage(t *testing.T) {
 
 func TestPublisherSendMapsOutboundToKafkaMessage(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	err := publisher.Send(context.Background(), &xevent.Outbound{
 		EventType:    "order.created",
@@ -201,12 +203,7 @@ func TestPublisherSendMapsOutboundToKafkaMessage(t *testing.T) {
 
 func TestPublisherPublishWithoutPartitionKeyOrEventID(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	err := publisher.Publish(context.Background(), &testEvent{Name: "alice"})
 	if err != nil {
@@ -225,12 +222,7 @@ func TestPublisherPublishWithoutPartitionKeyOrEventID(t *testing.T) {
 
 func TestPublisherPublishNilEventAndErrors(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	err := publisher.Publish(context.Background(), nil)
 	if !errors.Is(err, xevent.ErrNilEvent) {
@@ -251,12 +243,7 @@ func TestPublisherPublishNilEventAndErrors(t *testing.T) {
 
 func TestPublisherSendUsesOutboundTopicOverride(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "default-topic",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "default-topic")
 
 	err := publisher.Send(context.Background(), &xevent.Outbound{
 		EventType: "order.created",
@@ -274,11 +261,7 @@ func TestPublisherSendUsesOutboundTopicOverride(t *testing.T) {
 
 func TestPublisherSendUsesOutboundTopicWithoutDefault(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "")
 
 	err := publisher.Send(context.Background(), &xevent.Outbound{
 		EventType: "order.created",
@@ -296,12 +279,7 @@ func TestPublisherSendUsesOutboundTopicWithoutDefault(t *testing.T) {
 
 func TestPublisherSendFallsBackToDefaultTopic(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "default-topic",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "default-topic")
 
 	err := publisher.Send(context.Background(), &xevent.Outbound{
 		EventType: "order.created",
@@ -318,11 +296,7 @@ func TestPublisherSendFallsBackToDefaultTopic(t *testing.T) {
 
 func TestPublisherSendRequiresResolvedTopic(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "")
 
 	err := publisher.Send(context.Background(), &xevent.Outbound{
 		EventType: "order.created",
@@ -339,11 +313,7 @@ func TestPublisherSendRequiresResolvedTopic(t *testing.T) {
 
 func TestPublisherPublishRequiresResolvedTopic(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "")
 
 	err := publisher.Publish(context.Background(), &testEvent{Name: "alice"})
 	if !errors.Is(err, ErrTopicRequired) {
@@ -356,11 +326,7 @@ func TestPublisherPublishRequiresResolvedTopic(t *testing.T) {
 
 func TestPublisherPublishUsesEventTopicWithoutDefault(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "")
 
 	err := publisher.Publish(context.Background(), &testTopicEvent{
 		testEvent: testEvent{
@@ -398,12 +364,7 @@ func recordHeaderValue(headers []sarama.RecordHeader, key string) string {
 
 func TestPublisherBatchSendUsesPerItemProduceWhenBatchAPIExists(t *testing.T) {
 	producer := &fakeBatchProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	outbounds := []*xevent.Outbound{
 		{
@@ -453,12 +414,7 @@ func TestPublisherBatchSendUsesPerItemProduceWhenBatchAPIExists(t *testing.T) {
 }
 
 func TestPublisherBatchSendEmptyInput(t *testing.T) {
-	publisher := &Publisher{
-		producer:        &fakeBatchProducer{},
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(&fakeBatchProducer{}, "orders")
 
 	errs := publisher.BatchSend(context.Background(), nil)
 	if errs != nil {
@@ -473,12 +429,7 @@ func TestPublisherBatchSendEmptyInput(t *testing.T) {
 
 func TestPublisherBatchSendUsesPerItemProduce(t *testing.T) {
 	producer := &fakeProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	outbounds := []*xevent.Outbound{
 		{EventType: "order.created", EventID: "evt_1", Payload: []byte(`1`)},
@@ -514,12 +465,7 @@ func TestPublisherBatchSendReturnsErrorsPerOutbound(t *testing.T) {
 			},
 		},
 	}
-	publisher := &Publisher{
-		producer:        producer,
-		topic:           "orders",
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "orders")
 
 	outbounds := []*xevent.Outbound{
 		{EventType: "order.created", EventID: "evt_1", Payload: []byte(`1`)},
@@ -537,11 +483,7 @@ func TestPublisherBatchSendReturnsErrorsPerOutbound(t *testing.T) {
 
 func TestPublisherBatchSendValidatesOutbounds(t *testing.T) {
 	producer := &fakeBatchProducer{}
-	publisher := &Publisher{
-		producer:        producer,
-		eventTypeHeader: defaultEventTypeHeader,
-		eventIDHeader:   defaultEventIDHeader,
-	}
+	publisher := newTestPublisher(producer, "")
 
 	outbounds := []*xevent.Outbound{
 		{EventType: "order.created", EventID: "evt_1", Payload: []byte(`1`), Topic: "orders"},
@@ -579,4 +521,66 @@ func findProducedMessageByEventID(
 		}
 	}
 	return nil
+}
+
+func TestPublisherBatchSendBoundsConcurrency(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxSeen atomic.Int32
+	producer := &fakeProducer{
+		errFn: func(*produce.Message) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+			inFlight.Add(-1)
+			return nil
+		},
+	}
+
+	publisher := newTestPublisher(producer, "orders")
+	publisher.batchConcurrency = 4
+
+	outbounds := make([]*xevent.Outbound, 24)
+	for i := range outbounds {
+		outbounds[i] = &xevent.Outbound{
+			EventType:    "order.created",
+			EventID:      "evt",
+			PartitionKey: "k",
+			Payload:      []byte(`{}`),
+		}
+	}
+
+	errs := publisher.BatchSend(context.Background(), outbounds)
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("errs[%d] unexpected error: %v", i, err)
+		}
+	}
+	if got := maxSeen.Load(); got > 4 {
+		t.Fatalf("expected max concurrency <= 4, got %d", got)
+	}
+}
+
+func BenchmarkKafkaPublisherPublish(b *testing.B) {
+	noop := &noopProducer{}
+	pub := newTestPublisher(noop, "orders")
+	evt := &testEvent{ID: "evt_1", Key: "order_1", Name: "alice"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := pub.Publish(context.Background(), evt); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type noopProducer struct{}
+
+func (*noopProducer) Produce(_ context.Context, msg *produce.Message) (*produce.Result, error) {
+	return &produce.Result{Topic: msg.Topic}, nil
 }

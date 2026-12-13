@@ -217,3 +217,44 @@ func TestPrepareStoredRecordDefaultsAndClone(t *testing.T) {
 		t.Fatalf("expected clone copy, got %q", cloned.Payload)
 	}
 }
+
+type batchStubStore struct {
+	stubStore
+	batches [][]*Record
+}
+
+func (s *batchStubStore) AppendBatch(_ context.Context, records []*Record) error {
+	if s.appendErr != nil {
+		return s.appendErr
+	}
+	s.batches = append(s.batches, records)
+	return nil
+}
+
+func TestAppendEventsUsesBatchAppenderAndFallback(t *testing.T) {
+	bs := &batchStubStore{}
+	records, err := AppendEvents(
+		context.Background(),
+		bs,
+		AppendOptions{Topic: "orders"},
+		&testEvent{ID: "1", Key: "k1"},
+		&testEvent{ID: "2", Key: "k2"},
+	)
+	if err != nil {
+		t.Fatalf("AppendEvents returned error: %v", err)
+	}
+	if len(records) != 2 || len(bs.batches) != 1 || len(bs.batches[0]) != 2 {
+		t.Fatalf("expected single batch append of 2 records, got %d batches", len(bs.batches))
+	}
+
+	fallback := &stubStore{}
+	records, err = AppendEvents(
+		context.Background(),
+		fallback,
+		AppendOptions{Topic: "orders"},
+		&testEvent{ID: "3", Key: "k3"},
+	)
+	if err != nil || len(records) != 1 || fallback.appended == nil {
+		t.Fatalf("expected sequential fallback append, got err=%v records=%v", err, records)
+	}
+}

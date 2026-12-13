@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/codesjoy/pkg/basic/xevent"
@@ -27,11 +29,15 @@ import (
 )
 
 const (
-	defaultPollInterval = time.Second
-	defaultBatchSize    = 128
-	defaultClaimTTL     = 30 * time.Second
-	defaultRetryDelay   = time.Second
-	defaultMaxAttempts  = 3
+	defaultPollInterval    = time.Second
+	defaultMaxPollInterval = 5 * time.Second
+	defaultPollJitter      = 0.2
+	defaultBatchSize       = 128
+	defaultClaimTTL        = 30 * time.Second
+	defaultRetryDelay      = time.Second
+	defaultMaxRetryDelay   = 30 * time.Second
+	defaultMaxAttempts     = 3
+	defaultMaxConcurrency  = 32
 )
 
 // ErrBatchSendResultCountMismatch indicates a BatchSender returned a result
@@ -46,27 +52,48 @@ type RelayConfig struct {
 	Sender       xevent.Sender
 	Owner        string
 	PollInterval time.Duration
-	BatchSize    int
-	ClaimTTL     time.Duration
-	RetryDelay   time.Duration
-	MaxAttempts  int
+	// MaxPollInterval caps adaptive exponential idle backoff when consecutive
+	// polls find no records. Defaults to max(5s, PollInterval).
+	MaxPollInterval time.Duration
+	// PollJitter is the symmetric random jitter fraction in [0, 1) applied to
+	// idle poll delays to avoid multi-replica thundering herds.
+	// Zero defaults to 0.2 (±20%); negative values disable jitter.
+	PollJitter float64
+	BatchSize  int
+	ClaimTTL   time.Duration
+	RetryDelay time.Duration
+	// MaxRetryDelay caps exponential retry backoff (RetryDelay * 2^(attempts-1)).
+	// Defaults to max(30s, RetryDelay).
+	MaxRetryDelay time.Duration
+	MaxAttempts   int
+	// MaxConcurrency caps concurrent Sender.Send calls when Sender does not
+	// implement xevent.BatchSender. Defaults to 32.
+	MaxConcurrency int
+	// DeleteOnSent deletes claimed records directly upon successful delivery
+	// when Store implements BatchSentDeleter, avoiding sent-row table bloat.
+	DeleteOnSent bool
 	Now          func() time.Time
 	Logger       *slog.Logger
 }
 
 // Relay polls, claims, and sends outbox records.
 type Relay struct {
-	store        Store
-	sender       xevent.Sender
-	pollInterval time.Duration
-	batchSize    int
-	claimTTL     time.Duration
-	retryDelay   time.Duration
-	maxAttempts  int
-	now          func() time.Time
-	logger       *slog.Logger
-	owner        string
-	wakeCh       chan struct{}
+	store           Store
+	sender          xevent.Sender
+	pollInterval    time.Duration
+	maxPollInterval time.Duration
+	pollJitter      float64
+	batchSize       int
+	claimTTL        time.Duration
+	retryDelay      time.Duration
+	maxRetryDelay   time.Duration
+	maxAttempts     int
+	maxConcurrency  int
+	deleteOnSent    bool
+	now             func() time.Time
+	logger          *slog.Logger
+	owner           string
+	wakeCh          chan struct{}
 
 	processMu sync.Mutex
 }
@@ -80,9 +107,21 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 	if cfg.Sender == nil {
 		return nil, errors.New("xevent outbox sender is nil")
 	}
-	// Default optional numeric / duration fields.
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
+	}
+	if cfg.MaxPollInterval <= 0 {
+		cfg.MaxPollInterval = max(defaultMaxPollInterval, cfg.PollInterval)
+	} else if cfg.MaxPollInterval < cfg.PollInterval {
+		cfg.MaxPollInterval = cfg.PollInterval
+	}
+	switch {
+	case cfg.PollJitter < 0:
+		cfg.PollJitter = 0
+	case cfg.PollJitter == 0:
+		cfg.PollJitter = defaultPollJitter
+	case cfg.PollJitter >= 1:
+		cfg.PollJitter = 0.5
 	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = defaultBatchSize
@@ -93,8 +132,16 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 	if cfg.RetryDelay <= 0 {
 		cfg.RetryDelay = defaultRetryDelay
 	}
+	if cfg.MaxRetryDelay <= 0 {
+		cfg.MaxRetryDelay = max(defaultMaxRetryDelay, cfg.RetryDelay)
+	} else if cfg.MaxRetryDelay < cfg.RetryDelay {
+		cfg.MaxRetryDelay = cfg.RetryDelay
+	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = defaultMaxAttempts
+	}
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = defaultMaxConcurrency
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -102,60 +149,117 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	// Generate a unique owner ID so multiple relay instances do not clash.
 	if cfg.Owner == "" {
 		cfg.Owner = uuid.NewString()
 	}
 
 	return &Relay{
-		store:        cfg.Store,
-		sender:       cfg.Sender,
-		pollInterval: cfg.PollInterval,
-		batchSize:    cfg.BatchSize,
-		claimTTL:     cfg.ClaimTTL,
-		retryDelay:   cfg.RetryDelay,
-		maxAttempts:  cfg.MaxAttempts,
-		now:          cfg.Now,
-		logger:       cfg.Logger,
-		owner:        cfg.Owner,
-		wakeCh:       make(chan struct{}, 1),
+		store:           cfg.Store,
+		sender:          cfg.Sender,
+		pollInterval:    cfg.PollInterval,
+		maxPollInterval: cfg.MaxPollInterval,
+		pollJitter:      cfg.PollJitter,
+		batchSize:       cfg.BatchSize,
+		claimTTL:        cfg.ClaimTTL,
+		retryDelay:      cfg.RetryDelay,
+		maxRetryDelay:   cfg.MaxRetryDelay,
+		maxAttempts:     cfg.MaxAttempts,
+		maxConcurrency:  cfg.MaxConcurrency,
+		deleteOnSent:    cfg.DeleteOnSent,
+		now:             cfg.Now,
+		logger:          cfg.Logger,
+		owner:           cfg.Owner,
+		wakeCh:          make(chan struct{}, 1),
 	}, nil
 }
 
-// Run starts the polling relay loop until ctx is canceled or a store error occurs.
-//
-// The loop structure is: process immediately once, then wait on a ticker or
-// an explicit wake signal before processing again.
+// Run starts the adaptive polling relay loop until ctx is canceled or a store
+// error occurs. It drains immediately on start, resets its single timer after
+// each cycle so Wake never causes back-to-back empty scans, and backs off with
+// jitter during idle periods.
 func (r *Relay) Run(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	ticker := time.NewTicker(r.pollInterval)
-	defer ticker.Stop()
-
-	// Process immediately on start rather than waiting for the first tick.
-	if err := r.ProcessOnce(ctx); err != nil {
+	processed, err := r.processOnceCount(ctx)
+	if err != nil {
 		return err
 	}
 
+	idleStreak := 0
+	if processed == 0 {
+		idleStreak = 1
+	}
+
+	timer := time.NewTimer(r.nextPollDelay(idleStreak))
+	defer timer.Stop()
+
 	for {
+		woken := false
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		case <-r.wakeCh:
+			woken = true
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 
-		if err := r.ProcessOnce(ctx); err != nil {
+		// Coalesce any concurrent wake signal queued before the scan begins.
+		select {
+		case <-r.wakeCh:
+			woken = true
+		default:
+		}
+
+		processed, err = r.processOnceCount(ctx)
+		if err != nil {
 			return err
 		}
+
+		switch {
+		case processed > 0:
+			idleStreak = 0
+		case woken:
+			idleStreak = 1
+		default:
+			idleStreak++
+		}
+
+		timer.Reset(r.nextPollDelay(idleStreak))
 	}
 }
 
-// Wake requests one extra relay scan without blocking. If a wake signal is
-// already pending the new one is discarded — the relay will process on the
-// next cycle regardless.
+func (r *Relay) nextPollDelay(idleStreak int) time.Duration {
+	delay := r.pollInterval
+	if idleStreak > 1 && r.maxPollInterval > r.pollInterval {
+		shift := min(idleStreak-1, 16)
+		scaled := r.pollInterval << shift
+		if scaled <= 0 || scaled > r.maxPollInterval {
+			delay = r.maxPollInterval
+		} else {
+			delay = scaled
+		}
+	}
+
+	if r.pollJitter > 0 {
+		// #nosec G404 -- non-cryptographic jitter for idle relay poll backoff.
+		factor := 1.0 + (rand.Float64()*2.0-1.0)*r.pollJitter
+		jittered := time.Duration(float64(delay) * factor)
+		if jittered > 0 {
+			return jittered
+		}
+	}
+	return delay
+}
+
+// Wake requests one immediate relay scan without blocking.
 func (r *Relay) Wake() {
 	select {
 	case r.wakeCh <- struct{}{}:
@@ -164,9 +268,13 @@ func (r *Relay) Wake() {
 }
 
 // ProcessOnce drains all currently claimable outbox records. It repeatedly
-// claims batches until no more eligible records remain. The mutex prevents
-// concurrent ProcessOnce calls (e.g. from Run + manual invocation).
+// claims batches until no more eligible records remain.
 func (r *Relay) ProcessOnce(ctx context.Context) error {
+	_, err := r.processOnceCount(ctx)
+	return err
+}
+
+func (r *Relay) processOnceCount(ctx context.Context) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -174,7 +282,7 @@ func (r *Relay) ProcessOnce(ctx context.Context) error {
 	r.processMu.Lock()
 	defer r.processMu.Unlock()
 
-	// Drain loop: keep claiming batches until the store returns nothing.
+	total := 0
 	for {
 		now := r.now().UTC()
 		claimed, err := r.store.Claim(ctx, ClaimRequest{
@@ -184,20 +292,19 @@ func (r *Relay) ProcessOnce(ctx context.Context) error {
 			Limit:    r.batchSize,
 		})
 		if err != nil {
-			return err
+			return total, err
 		}
 		if len(claimed) == 0 {
-			return nil
+			return total, nil
 		}
 
+		total += len(claimed)
 		if err := r.processBatch(ctx, claimed); err != nil {
-			return err
+			return total, err
 		}
 	}
 }
 
-// processBatch sends records using BatchSender when available, falling back
-// to the goroutine-per-record approach otherwise.
 func (r *Relay) processBatch(ctx context.Context, records []Record) error {
 	if bs, ok := r.sender.(xevent.BatchSender); ok {
 		return r.processBatchBulk(ctx, records, bs)
@@ -205,15 +312,14 @@ func (r *Relay) processBatch(ctx context.Context, records []Record) error {
 	return r.processBatchIndividual(ctx, records)
 }
 
-// processBatchBulk sends all records through BatchSender in one call.
 func (r *Relay) processBatchBulk(
 	ctx context.Context,
 	records []Record,
 	bs xevent.BatchSender,
 ) error {
 	outbounds := make([]*xevent.Outbound, len(records))
-	for i, record := range records {
-		outbounds[i] = record.outbound()
+	for i := range records {
+		outbounds[i] = records[i].outboundShared()
 	}
 
 	errs := bs.BatchSend(ctx, outbounds)
@@ -226,20 +332,65 @@ func (r *Relay) processBatchBulk(
 		)
 	}
 
+	return r.finalizeBatch(ctx, records, errs)
+}
+
+func (r *Relay) processBatchIndividual(ctx context.Context, records []Record) error {
+	errs := make([]error, len(records))
+	if len(records) == 1 {
+		errs[0] = r.sender.Send(ctx, records[0].outboundShared())
+		return r.finalizeBatch(ctx, records, errs)
+	}
+
+	workers := min(len(records), r.maxConcurrency)
+	var next atomic.Int64
+	runWorker := func() {
+		for {
+			idx := int(next.Add(1) - 1)
+			if idx >= len(records) {
+				return
+			}
+			errs[idx] = r.sender.Send(ctx, records[idx].outboundShared())
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for w := 0; w < workers-1; w++ {
+		go func() {
+			defer wg.Done()
+			runWorker()
+		}()
+	}
+	runWorker()
+	wg.Wait()
+
+	return r.finalizeBatch(ctx, records, errs)
+}
+
+// finalizeBatch batches all successful deliveries into a single store update
+// (or delete when DeleteOnSent is enabled) and transitions failed items with
+// exponential retry backoff.
+func (r *Relay) finalizeBatch(ctx context.Context, records []Record, errs []error) error {
 	transitionCtx := relayTransitionContext(ctx)
 	now := r.now().UTC()
 
-	var joinErrs []error
+	sentIDs := make([]uint64, 0, len(records))
 	for i, err := range errs {
 		if err == nil {
-			if markErr := r.store.MarkSent(transitionCtx, MarkSentRequest{
-				ID:     records[i].ID,
-				Owner:  r.owner,
-				Now:    now,
-				SentAt: now,
-			}); markErr != nil {
-				joinErrs = append(joinErrs, markErr)
-			}
+			sentIDs = append(sentIDs, records[i].ID)
+		}
+	}
+
+	var joinErrs []error
+	if len(sentIDs) > 0 {
+		if err := r.finalizeSentIDs(transitionCtx, sentIDs, now); err != nil {
+			joinErrs = append(joinErrs, err)
+		}
+	}
+
+	for i, err := range errs {
+		if err == nil {
 			continue
 		}
 		if handleErr := r.handleSendError(transitionCtx, records[i], now, err); handleErr != nil {
@@ -249,69 +400,54 @@ func (r *Relay) processBatchBulk(
 	return errors.Join(joinErrs...)
 }
 
-// processBatchIndividual sends each record concurrently using a goroutine-per-record
-// pattern. A WaitGroup coordinates completion; a mutex guards the shared
-// error slice.
-func (r *Relay) processBatchIndividual(ctx context.Context, records []Record) error {
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	errs := make([]error, 0, len(records))
-
-	for _, record := range records {
-		record := record
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := r.processRecord(ctx, record); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			}
-		}()
+func (r *Relay) finalizeSentIDs(ctx context.Context, sentIDs []uint64, now time.Time) error {
+	if r.deleteOnSent {
+		if deleter, ok := r.store.(BatchSentDeleter); ok {
+			return deleter.DeleteSentBatch(ctx, sentIDs, MarkSentRequest{
+				Owner:  r.owner,
+				Now:    now,
+				SentAt: now,
+			})
+		}
 	}
 
-	wg.Wait()
-	return errors.Join(errs...)
-}
+	if len(sentIDs) > 1 {
+		if marker, ok := r.store.(BatchSentMarker); ok {
+			return marker.MarkSentBatch(ctx, sentIDs, MarkSentRequest{
+				Owner:  r.owner,
+				Now:    now,
+				SentAt: now,
+			})
+		}
+	}
 
-// processRecord sends one record and transitions its store state. Two
-// contexts are used: ctx governs the send (and may be canceled by the caller),
-// while transitionCtx is used for store mutations and is never canceled
-// mid-flight.
-func (r *Relay) processRecord(ctx context.Context, record Record) error {
-	now := r.now().UTC()
-	transitionCtx := relayTransitionContext(ctx)
-
-	// Send using the original (possibly cancelable) context.
-	sendErr := r.sender.Send(ctx, record.outbound())
-	if sendErr == nil {
-		return r.store.MarkSent(transitionCtx, MarkSentRequest{
-			ID:     record.ID,
+	var joinErrs []error
+	for _, id := range sentIDs {
+		if err := r.store.MarkSent(ctx, MarkSentRequest{
+			ID:     id,
 			Owner:  r.owner,
 			Now:    now,
 			SentAt: now,
-		})
+		}); err != nil {
+			joinErrs = append(joinErrs, err)
+		}
 	}
-
-	return r.handleSendError(transitionCtx, record, now, sendErr)
+	return errors.Join(joinErrs...)
 }
 
-// handleSendError decides between retry and permanent failure based on the
-// attempt count. When the record has not exhausted retries it is rescheduled
-// with a delay; otherwise it is marked as permanently failed.
 func (r *Relay) handleSendError(
 	ctx context.Context,
 	record Record,
 	now time.Time,
 	sendErr error,
 ) error {
-	// Still within the retry budget — schedule another attempt.
 	if record.Attempts < r.maxAttempts {
+		delay := r.retryBackoff(record.Attempts)
 		retryErr := r.store.Retry(ctx, RetryRequest{
 			ID:              record.ID,
 			Owner:           r.owner,
 			Now:             now,
-			NextAvailableAt: now.Add(r.retryDelay),
+			NextAvailableAt: now.Add(delay),
 			LastError:       sendErr.Error(),
 		})
 		if retryErr == nil {
@@ -320,6 +456,7 @@ func (r *Relay) handleSendError(
 				"record_id", record.ID,
 				"event_type", record.EventType,
 				"attempts", record.Attempts,
+				"retry_in", delay,
 				"error", sendErr.Error(),
 			)
 			return nil
@@ -327,7 +464,6 @@ func (r *Relay) handleSendError(
 		return errors.Join(sendErr, retryErr)
 	}
 
-	// Retries exhausted — mark permanently failed.
 	failErr := r.store.MarkFailed(ctx, FailRequest{
 		ID:        record.ID,
 		Owner:     r.owner,
@@ -347,6 +483,18 @@ func (r *Relay) handleSendError(
 	return errors.Join(sendErr, failErr)
 }
 
+func (r *Relay) retryBackoff(attempts int) time.Duration {
+	if attempts <= 1 || r.maxRetryDelay <= r.retryDelay {
+		return r.retryDelay
+	}
+	shift := min(attempts-1, 30)
+	delay := r.retryDelay << shift
+	if delay <= 0 || delay > r.maxRetryDelay {
+		return r.maxRetryDelay
+	}
+	return delay
+}
+
 func (r Record) outbound() *xevent.Outbound {
 	return &xevent.Outbound{
 		EventType:    r.EventType,
@@ -357,10 +505,18 @@ func (r Record) outbound() *xevent.Outbound {
 	}
 }
 
-// relayTransitionContext returns a fresh context when ctx is nil or already
-// canceled. Store state transitions (MarkSent, Retry, MarkFailed) must succeed
-// even when the original caller context is done, to avoid leaving records in
-// an inconsistent state (claimed but never finalized).
+// outboundShared constructs an Outbound sharing r.Payload for internal Relay
+// dispatch where r was freshly returned by Store.Claim and is discarded after send.
+func (r Record) outboundShared() *xevent.Outbound {
+	return &xevent.Outbound{
+		EventType:    r.EventType,
+		EventID:      r.EventID,
+		PartitionKey: r.PartitionKey,
+		Payload:      r.Payload,
+		Topic:        r.Topic,
+	}
+}
+
 func relayTransitionContext(ctx context.Context) context.Context {
 	if ctx == nil || ctx.Err() != nil {
 		return context.Background()

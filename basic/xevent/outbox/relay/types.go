@@ -15,6 +15,7 @@
 package outbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"time"
@@ -90,6 +91,26 @@ type Store interface {
 	MarkSent(context.Context, MarkSentRequest) error
 	Retry(context.Context, RetryRequest) error
 	MarkFailed(context.Context, FailRequest) error
+}
+
+// BatchAppender is an optional Store extension that persists multiple records
+// in a single storage operation.
+type BatchAppender interface {
+	AppendBatch(ctx context.Context, records []*Record) error
+}
+
+// BatchSentMarker is an optional Store extension that marks multiple claimed
+// records as sent in a single storage operation.
+// MarkSentRequest.ID is ignored in favor of ids.
+type BatchSentMarker interface {
+	MarkSentBatch(ctx context.Context, ids []uint64, req MarkSentRequest) error
+}
+
+// BatchSentDeleter is an optional Store extension that deletes claimed records
+// upon successful delivery instead of retaining sent rows.
+// MarkSentRequest.ID is ignored in favor of ids.
+type BatchSentDeleter interface {
+	DeleteSentBatch(ctx context.Context, ids []uint64, req MarkSentRequest) error
 }
 
 // ClaimRequest controls one claim batch.
@@ -168,8 +189,8 @@ func AppendEvent(
 		return nil, err
 	}
 
-	// Step 2: build a pending record from the outbound.
-	record, err := NewRecord(outbound, opts)
+	// Step 2: build a pending record from the freshly encoded outbound without re-cloning.
+	record, err := newRecord(outbound, opts, false)
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +202,56 @@ func AppendEvent(
 	return record, nil
 }
 
+// AppendEvents encodes multiple xevent.Event values and appends them into store.
+// When store implements BatchAppender, all records are persisted in a single
+// batch operation; otherwise Append is called sequentially.
+func AppendEvents(
+	ctx context.Context,
+	store Store,
+	opts AppendOptions,
+	events ...xevent.Event,
+) ([]*Record, error) {
+	if store == nil {
+		return nil, errors.New("xevent outbox store is nil")
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+
+	records := make([]*Record, len(events))
+	for i, event := range events {
+		outbound, err := xevent.Encode(event)
+		if err != nil {
+			return nil, err
+		}
+		record, err := newRecord(outbound, opts, false)
+		if err != nil {
+			return nil, err
+		}
+		records[i] = record
+	}
+
+	if batchStore, ok := store.(BatchAppender); ok {
+		if err := batchStore.AppendBatch(ctx, records); err != nil {
+			return nil, err
+		}
+		return records, nil
+	}
+
+	for _, record := range records {
+		if err := store.Append(ctx, record); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
 // NewRecord converts one outbound payload into a pending outbox record.
 func NewRecord(outbound *xevent.Outbound, opts AppendOptions) (*Record, error) {
+	return newRecord(outbound, opts, true)
+}
+
+func newRecord(outbound *xevent.Outbound, opts AppendOptions, copyPayload bool) (*Record, error) {
 	if outbound == nil {
 		return nil, xevent.ErrNilOutbound
 	}
@@ -190,11 +259,16 @@ func NewRecord(outbound *xevent.Outbound, opts AppendOptions) (*Record, error) {
 		return nil, xevent.ErrEventTypeRequired
 	}
 
+	payload := outbound.Payload
+	if copyPayload {
+		payload = cloneBytes(payload)
+	}
+
 	record := &Record{
 		EventType:    outbound.EventType,
 		EventID:      outbound.EventID,
 		PartitionKey: outbound.PartitionKey,
-		Payload:      cloneBytes(outbound.Payload),
+		Payload:      payload,
 		Topic:        outbound.Topic,
 		Status:       StatusPending,
 	}
@@ -248,10 +322,7 @@ func cloneRecord(record Record) Record {
 
 // cloneBytes returns a shallow-independent copy of src.
 func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
-	}
-	return append([]byte(nil), src...)
+	return bytes.Clone(src)
 }
 
 // normalizeClaimRequest validates required fields and defaults Now to the

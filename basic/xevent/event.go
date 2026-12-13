@@ -15,9 +15,9 @@
 package xevent
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 )
 
@@ -28,6 +28,8 @@ type Event interface {
 	PartitionKey() string
 	Topic() string
 	MarshalPayload() ([]byte, error)
+	// UnmarshalPayload decodes data into the concrete event receiver.
+	// Implementations must treat data as read-only and must not retain it after returning.
 	UnmarshalPayload([]byte) error
 }
 
@@ -48,6 +50,7 @@ type Handler func(context.Context, *Message) error
 type EventContext struct {
 	Message *Message
 	Event   Event
+	orig    Event
 }
 
 // Next invokes the next event middleware or the routed typed handler.
@@ -122,7 +125,7 @@ type discardError struct {
 }
 
 func (e discardError) Error() string {
-	return fmt.Sprintf("%s: %v", ErrDiscard, e.err)
+	return ErrDiscard.Error() + ": " + e.err.Error()
 }
 
 func (e discardError) Is(target error) bool {
@@ -158,8 +161,5 @@ func isNilValue(v any) bool {
 // cloneBytes returns a deep copy of src so the caller cannot accidentally
 // alias and mutate the original slice.
 func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
-	}
-	return append([]byte(nil), src...)
+	return bytes.Clone(src)
 }

@@ -16,6 +16,7 @@
 package kafka
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 
@@ -36,8 +37,9 @@ var (
 )
 
 const (
-	defaultEventTypeHeader = "x-event-type"
-	defaultEventIDHeader   = "x-event-id"
+	defaultEventTypeHeader  = "x-event-type"
+	defaultEventIDHeader    = "x-event-id"
+	defaultBatchConcurrency = 32
 )
 
 func normalizeHeaderName(name string, defaultValue string) string {
@@ -48,11 +50,15 @@ func normalizeHeaderName(name string, defaultValue string) string {
 	return trimmed
 }
 
-func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
+func normalizeBatchConcurrency(n int) int {
+	if n <= 0 {
+		return defaultBatchConcurrency
 	}
-	return append([]byte(nil), src...)
+	return n
+}
+
+func cloneBytes(src []byte) []byte {
+	return bytes.Clone(src)
 }
 
 func consumerHeaderValue(headers []*sarama.RecordHeader, key string) string {

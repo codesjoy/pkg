@@ -15,6 +15,7 @@
 package shared
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"time"
@@ -89,14 +90,8 @@ func CloneDBRecord(record DBRecord) DBRecord {
 		value := *record.HandoffFromID
 		cloned.HandoffFromID = &value
 	}
-	if record.ClaimUntil != nil {
-		value := record.ClaimUntil.UTC()
-		cloned.ClaimUntil = &value
-	}
-	if record.SentAt != nil {
-		value := record.SentAt.UTC()
-		cloned.SentAt = &value
-	}
+	cloned.ClaimUntil = cloneTimePtr(record.ClaimUntil)
+	cloned.SentAt = cloneTimePtr(record.SentAt)
 	if !record.AvailableAt.IsZero() {
 		cloned.AvailableAt = record.AvailableAt.UTC()
 	}
@@ -109,58 +104,38 @@ func CloneDBRecord(record DBRecord) DBRecord {
 	return cloned
 }
 
-// RelayRecordToDBRecord converts a relay Record into a DBRecord, applying
-// defaults for MessageID, Mode, Status, and normalising all timestamps to UTC.
+// RelayRecordToDBRecord converts a relay Record into a DBRecord in a single
+// pass, applying defaults for MessageID, Mode, Status, and normalising all
+// timestamps to UTC.
 func RelayRecordToDBRecord(record outbox.Record, now time.Time) DBRecord {
-	stored := CloneDBRecord(DBRecord{
+	nowUTC := now.UTC()
+	status := string(record.Status)
+	if status == "" {
+		status = string(outbox.StatusPending)
+	}
+
+	return DBRecord{
 		ID:           record.ID,
+		MessageID:    uuid.NewString(),
 		Mode:         ModeRelay,
 		EventType:    record.EventType,
 		EventID:      record.EventID,
 		PartitionKey: record.PartitionKey,
 		Payload:      cloneBytes(record.Payload),
 		Topic:        record.Topic,
-		AvailableAt:  record.AvailableAt,
-		Status:       string(record.Status),
+		AvailableAt:  normalizeOrDefaultUTC(record.AvailableAt, nowUTC),
+		Status:       status,
 		Attempts:     record.Attempts,
 		LastError:    record.LastError,
 		ClaimOwner:   record.ClaimOwner,
 		ClaimUntil:   cloneTimePtr(record.ClaimUntil),
 		SentAt:       cloneTimePtr(record.SentAt),
-		CreatedAt:    record.CreatedAt,
-		UpdatedAt:    record.UpdatedAt,
-	})
-	if strings.TrimSpace(stored.MessageID) == "" {
-		stored.MessageID = uuid.NewString()
+		CreatedAt:    normalizeOrDefaultUTC(record.CreatedAt, nowUTC),
+		UpdatedAt:    normalizeOrDefaultUTC(record.UpdatedAt, nowUTC),
 	}
-	if stored.Mode == "" {
-		stored.Mode = ModeRelay
-	}
-	if stored.Status == "" {
-		stored.Status = string(outbox.StatusPending)
-	}
-	if stored.AvailableAt.IsZero() {
-		stored.AvailableAt = now.UTC()
-	} else {
-		stored.AvailableAt = stored.AvailableAt.UTC()
-	}
-	if stored.CreatedAt.IsZero() {
-		stored.CreatedAt = now.UTC()
-	} else {
-		stored.CreatedAt = stored.CreatedAt.UTC()
-	}
-	if stored.UpdatedAt.IsZero() {
-		stored.UpdatedAt = now.UTC()
-	} else {
-		stored.UpdatedAt = stored.UpdatedAt.UTC()
-	}
-	if stored.ClaimOwner == "" {
-		stored.ClaimOwner = ""
-	}
-	return stored
 }
 
-// DBRecordToRelayRecord converts a DBRecord back to a relay Record.
+// DBRecordToRelayRecord converts a DBRecord back to a relay Record with deep-copied buffers.
 func DBRecordToRelayRecord(record DBRecord) outbox.Record {
 	return outbox.Record{
 		ID:           record.ID,
@@ -181,8 +156,32 @@ func DBRecordToRelayRecord(record DBRecord) outbox.Record {
 	}
 }
 
+// ownedDBRecordToRelayRecord transfers ownership of an unshared local DBRecord
+// into a relay Record without duplicating Payload or time pointers.
+func ownedDBRecordToRelayRecord(record DBRecord) outbox.Record {
+	normalizeTimePtrInPlace(record.ClaimUntil)
+	normalizeTimePtrInPlace(record.SentAt)
+	return outbox.Record{
+		ID:           record.ID,
+		EventType:    record.EventType,
+		EventID:      record.EventID,
+		PartitionKey: record.PartitionKey,
+		Payload:      record.Payload,
+		Topic:        record.Topic,
+		AvailableAt:  record.AvailableAt.UTC(),
+		Status:       outbox.Status(record.Status),
+		Attempts:     record.Attempts,
+		LastError:    record.LastError,
+		ClaimOwner:   record.ClaimOwner,
+		ClaimUntil:   record.ClaimUntil,
+		SentAt:       record.SentAt,
+		CreatedAt:    record.CreatedAt.UTC(),
+		UpdatedAt:    record.UpdatedAt.UTC(),
+	}
+}
+
 // DebeziumRecordToDBRecord converts a debezium Record into a DBRecord with
-// validation. It returns an error if EventType or Topic is empty.
+// validation in a single pass. It returns an error if EventType or Topic is empty.
 func DebeziumRecordToDBRecord(record debezium.Record, now time.Time) (DBRecord, error) {
 	if strings.TrimSpace(record.EventType) == "" {
 		return DBRecord{}, xevent.ErrEventTypeRequired
@@ -191,40 +190,27 @@ func DebeziumRecordToDBRecord(record debezium.Record, now time.Time) (DBRecord, 
 		return DBRecord{}, debezium.ErrTopicRequired
 	}
 
-	stored := CloneDBRecord(DBRecord{
-		MessageID:    strings.TrimSpace(record.ID),
+	nowUTC := now.UTC()
+	messageID := strings.TrimSpace(record.ID)
+	if messageID == "" {
+		messageID = uuid.NewString()
+	}
+	createdAt := normalizeOrDefaultUTC(record.CreatedAt, nowUTC)
+
+	return DBRecord{
+		MessageID:    messageID,
 		Mode:         ModeCDC,
 		EventType:    record.EventType,
 		EventID:      record.EventID,
 		PartitionKey: record.PartitionKey,
 		Payload:      cloneBytes(record.Payload),
 		Topic:        record.Topic,
-		CreatedAt:    record.CreatedAt,
-	})
-	if stored.MessageID == "" {
-		stored.MessageID = uuid.NewString()
-	}
-	if stored.Mode == "" {
-		stored.Mode = ModeCDC
-	}
-	if stored.AvailableAt.IsZero() {
-		stored.AvailableAt = now.UTC()
-	} else {
-		stored.AvailableAt = stored.AvailableAt.UTC()
-	}
-	stored.Status = ""
-	stored.ClaimOwner = ""
-	if stored.CreatedAt.IsZero() {
-		stored.CreatedAt = now.UTC()
-	} else {
-		stored.CreatedAt = stored.CreatedAt.UTC()
-	}
-	if stored.UpdatedAt.IsZero() {
-		stored.UpdatedAt = stored.CreatedAt
-	} else {
-		stored.UpdatedAt = stored.UpdatedAt.UTC()
-	}
-	return stored, nil
+		AvailableAt:  nowUTC,
+		Status:       "",
+		ClaimOwner:   "",
+		CreatedAt:    createdAt,
+		UpdatedAt:    createdAt,
+	}, nil
 }
 
 // DBRecordToDebeziumRecord converts a DBRecord back to a debezium Record.
@@ -240,6 +226,20 @@ func DBRecordToDebeziumRecord(record DBRecord) debezium.Record {
 	}
 }
 
+// ownedDBRecordToDebeziumRecord transfers ownership of an unshared local DBRecord
+// into a debezium Record without duplicating Payload.
+func ownedDBRecordToDebeziumRecord(record DBRecord) debezium.Record {
+	return debezium.Record{
+		ID:           record.MessageID,
+		Topic:        record.Topic,
+		PartitionKey: record.PartitionKey,
+		EventType:    record.EventType,
+		EventID:      record.EventID,
+		Payload:      record.Payload,
+		CreatedAt:    record.CreatedAt.UTC(),
+	}
+}
+
 // PrepareCutoverDebeziumRecord builds a CDC DBRecord from a relay DBRecord for
 // handoff during cutover. The resulting record references the source relay row
 // via HandoffFromID.
@@ -248,13 +248,14 @@ func PrepareCutoverDebeziumRecord(record DBRecord, now time.Time) (DBRecord, err
 		return DBRecord{}, debezium.ErrTopicRequired
 	}
 
+	nowUTC := now.UTC()
 	messageID := strings.TrimSpace(record.MessageID)
 	if messageID == "" {
 		messageID = uuid.NewString()
 	}
 
 	sourceID := record.ID
-	return CloneDBRecord(DBRecord{
+	return DBRecord{
 		MessageID:     messageID,
 		Mode:          ModeCDC,
 		HandoffFromID: &sourceID,
@@ -263,12 +264,12 @@ func PrepareCutoverDebeziumRecord(record DBRecord, now time.Time) (DBRecord, err
 		PartitionKey:  record.PartitionKey,
 		Payload:       cloneBytes(record.Payload),
 		Topic:         record.Topic,
-		AvailableAt:   now.UTC(),
+		AvailableAt:   nowUTC,
 		Status:        "",
 		ClaimOwner:    "",
-		CreatedAt:     now.UTC(),
-		UpdatedAt:     now.UTC(),
-	}), nil
+		CreatedAt:     nowUTC,
+		UpdatedAt:     nowUTC,
+	}, nil
 }
 
 // NormalizeContext returns context.Background when ctx is nil, otherwise
@@ -311,19 +312,27 @@ func IsRelayCutoverEligible(record DBRecord, now time.Time) bool {
 	}
 }
 
-// cloneBytes returns a shallow-independent copy of src.
-func cloneBytes(src []byte) []byte {
-	if src == nil {
-		return nil
+func normalizeOrDefaultUTC(value time.Time, fallbackUTC time.Time) time.Time {
+	if value.IsZero() {
+		return fallbackUTC
 	}
-	return append([]byte(nil), src...)
+	return value.UTC()
 }
 
-// cloneTimePtr returns a UTC-normalised copy of the pointed-to time, or nil.
+func cloneBytes(src []byte) []byte {
+	return bytes.Clone(src)
+}
+
 func cloneTimePtr(value *time.Time) *time.Time {
 	if value == nil {
 		return nil
 	}
 	cloned := value.UTC()
 	return &cloned
+}
+
+func normalizeTimePtrInPlace(value *time.Time) {
+	if value != nil {
+		*value = value.UTC()
+	}
 }

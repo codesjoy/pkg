@@ -468,3 +468,146 @@ func TestRelayProcessOnceRejectsBatchResultCountMismatch(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayDeleteOnSentAndExponentialRetryBackoff(t *testing.T) {
+	store := NewMemoryStore()
+	now := time.Date(2026, 4, 16, 10, 0, 0, 0, time.UTC)
+
+	records, err := AppendEvents(
+		context.Background(),
+		store,
+		AppendOptions{AvailableAt: now.Add(-time.Minute)},
+		&stubEvent{eventID: "ok-1"},
+		&stubEvent{eventID: "ok-2"},
+	)
+	if err != nil {
+		t.Fatalf("AppendEvents returned error: %v", err)
+	}
+	// Make partition keys distinct so both claim in one batch.
+	store.mu.Lock()
+	r0 := store.records[records[0].ID]
+	r0.PartitionKey = "p1"
+	store.records[r0.ID] = r0
+	r1 := store.records[records[1].ID]
+	r1.PartitionKey = "p2"
+	store.records[r1.ID] = r1
+	store.mu.Unlock()
+
+	retryRec := &Record{
+		EventType:    "evt",
+		EventID:      "exp-retry",
+		PartitionKey: "p3",
+		Payload:      []byte("retry"),
+		Status:       StatusPending,
+		Attempts:     1, // Claim increments to 2 -> backoff should be 2 * RetryDelay
+		AvailableAt:  now.Add(-time.Minute),
+	}
+	if err := store.Append(context.Background(), retryRec); err != nil {
+		t.Fatalf("Append retryRec returned error: %v", err)
+	}
+
+	sender := &fakeBatchSender{
+		fakeSender: fakeSender{
+			errByID: map[string]error{
+				"exp-retry": errors.New("broker blip"),
+			},
+		},
+	}
+
+	relay, err := NewRelay(RelayConfig{
+		Store:           store,
+		Sender:          sender,
+		Owner:           "relay-exp",
+		PollInterval:    20 * time.Millisecond,
+		MaxPollInterval: 100 * time.Millisecond,
+		PollJitter:      0.2,
+		RetryDelay:      2 * time.Second,
+		MaxRetryDelay:   10 * time.Second,
+		MaxAttempts:     4,
+		DeleteOnSent:    true,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewRelay returned error: %v", err)
+	}
+
+	if err := relay.ProcessOnce(context.Background()); err != nil {
+		t.Fatalf("ProcessOnce returned error: %v", err)
+	}
+
+	store.mu.Lock()
+	_, ok0 := store.records[records[0].ID]
+	_, ok1 := store.records[records[1].ID]
+	gotRetry := store.records[retryRec.ID]
+	store.mu.Unlock()
+
+	if ok0 || ok1 {
+		t.Fatalf("expected DeleteOnSent to remove sent records, ok0=%v ok1=%v", ok0, ok1)
+	}
+	if wantAvail := now.Add(4 * time.Second); !gotRetry.AvailableAt.Equal(wantAvail) {
+		t.Fatalf(
+			"expected exponential retry available_at=%v, got %v",
+			wantAvail,
+			gotRetry.AvailableAt,
+		)
+	}
+
+	// Verify nextPollDelay adaptive backoff and cap.
+	noJitterRelay, err := NewRelay(RelayConfig{
+		Store:           store,
+		Sender:          sender,
+		PollInterval:    100 * time.Millisecond,
+		MaxPollInterval: 350 * time.Millisecond,
+		PollJitter:      -1,
+	})
+	if err != nil {
+		t.Fatalf("NewRelay returned error: %v", err)
+	}
+	if d := noJitterRelay.nextPollDelay(1); d != 100*time.Millisecond {
+		t.Fatalf("streak 1 delay = %v, want 100ms", d)
+	}
+	if d := noJitterRelay.nextPollDelay(2); d != 200*time.Millisecond {
+		t.Fatalf("streak 2 delay = %v, want 200ms", d)
+	}
+	if d := noJitterRelay.nextPollDelay(3); d != 350*time.Millisecond {
+		t.Fatalf("streak 3 delay = %v, want capped 350ms", d)
+	}
+}
+
+func BenchmarkRelayProcessOnceBatch128(b *testing.B) {
+	now := time.Date(2026, 4, 16, 10, 0, 0, 0, time.UTC)
+	sender := &fakeBatchSender{}
+
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		store := NewMemoryStore()
+		batch := make([]*Record, 128)
+		for j := range batch {
+			batch[j] = &Record{
+				EventType:   "order.created",
+				EventID:     "evt",
+				Payload:     []byte("payload"),
+				Status:      StatusPending,
+				AvailableAt: now,
+			}
+		}
+		if err := store.AppendBatch(context.Background(), batch); err != nil {
+			b.Fatal(err)
+		}
+		relay, err := NewRelay(RelayConfig{
+			Store:     store,
+			Sender:    sender,
+			BatchSize: 128,
+			Now:       func() time.Time { return now },
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+
+		if err := relay.ProcessOnce(context.Background()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

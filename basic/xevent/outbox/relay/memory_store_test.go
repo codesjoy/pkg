@@ -233,3 +233,102 @@ func containsSubstring(value string, needle string) bool {
 	}
 	return false
 }
+
+func TestMemoryStoreUnorderedPartitionAndBatchTransitions(t *testing.T) {
+	store := NewMemoryStore()
+	now := time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC)
+
+	batch := []*Record{
+		{EventType: "evt", EventID: "u1", PartitionKey: "", Payload: []byte("1"), AvailableAt: now},
+		{EventType: "evt", EventID: "u2", PartitionKey: "", Payload: []byte("2"), AvailableAt: now},
+	}
+	if err := store.AppendBatch(context.Background(), batch); err != nil {
+		t.Fatalf("AppendBatch returned error: %v", err)
+	}
+
+	claimed, err := store.Claim(context.Background(), ClaimRequest{
+		Owner:    "owner-1",
+		Now:      now,
+		ClaimTTL: time.Minute,
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("Claim returned error: %v", err)
+	}
+	if len(claimed) != 2 {
+		t.Fatalf("expected both unordered records claimed concurrently, got %d", len(claimed))
+	}
+
+	ids := []uint64{claimed[0].ID, claimed[1].ID}
+	if err := store.MarkSentBatch(context.Background(), ids, MarkSentRequest{
+		Owner:  "wrong-owner",
+		Now:    now,
+		SentAt: now,
+	}); !errors.Is(err, ErrClaimNotOwned) {
+		t.Fatalf("expected ErrClaimNotOwned, got %v", err)
+	}
+
+	if err := store.MarkSentBatch(context.Background(), ids, MarkSentRequest{
+		Owner:  "owner-1",
+		Now:    now,
+		SentAt: now,
+	}); err != nil {
+		t.Fatalf("MarkSentBatch returned error: %v", err)
+	}
+
+	// Idle claim after 100% sent should be O(1) empty.
+	again, err := store.Claim(context.Background(), ClaimRequest{
+		Owner:    "owner-1",
+		Now:      now,
+		ClaimTTL: time.Minute,
+		Limit:    10,
+	})
+	if err != nil || len(again) != 0 {
+		t.Fatalf("expected empty claim after MarkSentBatch, got len=%d err=%v", len(again), err)
+	}
+}
+
+func BenchmarkMemoryStoreClaimWithLargeSentHistory(b *testing.B) {
+	store := NewMemoryStore()
+	now := time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC)
+
+	// Populate 10,000 historical sent records plus 5,000 future delayed records.
+	for i := 0; i < 10000; i++ {
+		rec := &Record{
+			EventType:   "evt",
+			Payload:     []byte("sent"),
+			Status:      StatusSent,
+			AvailableAt: now.Add(-time.Hour),
+		}
+		if err := store.Append(context.Background(), rec); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 0; i < 5000; i++ {
+		rec := &Record{
+			EventType:   "evt",
+			Payload:     []byte("future"),
+			Status:      StatusPending,
+			AvailableAt: now.Add(time.Hour),
+		}
+		if err := store.Append(context.Background(), rec); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	req := ClaimRequest{
+		Owner:    "bench-owner",
+		Now:      now,
+		ClaimTTL: time.Minute,
+		Limit:    128,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		claimed, err := store.Claim(context.Background(), req)
+		if err != nil || len(claimed) != 0 {
+			b.Fatalf("unexpected result: len=%d err=%v", len(claimed), err)
+		}
+	}
+}

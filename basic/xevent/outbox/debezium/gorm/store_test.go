@@ -703,3 +703,34 @@ func insertRelayRecord(t *testing.T, db *gorm.DB, record *outbox.Record) {
 	}
 	*record = shared.DBRecordToRelayRecord(stored)
 }
+
+func TestDebeziumAppendEventsUsesGORMStoreBatch(t *testing.T) {
+	db := openTestDB(t)
+	autoMigrateTestSchema(t, db)
+	store, err := NewGORMStore(GORMStoreConfig{DB: db})
+	if err != nil {
+		t.Fatalf("NewGORMStore returned error: %v", err)
+	}
+
+	records, err := debezium.AppendEvents(
+		context.Background(),
+		store,
+		debezium.AppendOptions{Topic: "orders"},
+		&testEvent{ID: "b1", Key: "k1", Value: "v1"},
+		&testEvent{ID: "b2", Key: "k2", Value: "v2"},
+	)
+	if err != nil {
+		t.Fatalf("AppendEvents returned error: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("expected 2 appended records, got %d", len(records))
+	}
+
+	var count int64
+	if err := db.Model(&debezium.Record{}).Count(&count).Error; err != nil {
+		t.Fatalf("Count returned error: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 persisted rows, got %d", count)
+	}
+}

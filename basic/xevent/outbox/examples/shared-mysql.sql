@@ -20,5 +20,6 @@ CREATE TABLE xevent_outbox_records (
   PRIMARY KEY (id),
   UNIQUE KEY idx_xevent_outbox_handoff_from_id (handoff_from_id),
   KEY idx_xevent_outbox_mode_status_partition_available_id (mode, status, partition_key, available_at, id),
+  KEY idx_xevent_outbox_mode_status_available_id (mode, status, available_at, id),
   KEY idx_xevent_outbox_mode_created_at (mode, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
