@@ -17,6 +17,7 @@ package xerror
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"google.golang.org/genproto/googleapis/rpc/code"
@@ -235,5 +236,181 @@ func TestIsCode_TypedNilError(t *testing.T) {
 
 	if IsCode(err, code.Code_UNKNOWN) {
 		t.Fatal("expected IsCode to reject typed-nil *Error")
+	}
+}
+
+// valueReason exercises a non-pointer carrier with enum-like reason methods.
+type valueReason int32
+
+func (valueReason) Error() string               { return "missing" }
+func (valueReason) Code() code.Code             { return code.Code_NOT_FOUND }
+func (valueReason) Reason() string              { return "NOT_FOUND" }
+func (valueReason) Domain() string              { return "user.v1" }
+func (valueReason) Metadata() map[string]string { return nil }
+
+type asWrapper struct {
+	cause error
+	match *Error
+}
+
+func (w *asWrapper) Error() string { return "custom" }
+func (w *asWrapper) Unwrap() error { return w.cause }
+
+func (w *asWrapper) As(target any) bool {
+	if w.match == nil {
+		return false
+	}
+	switch p := target.(type) {
+	case *CodeCarrier:
+		*p = w.match
+	case *ReasonCarrier:
+		*p = w.match
+	default:
+		return false
+	}
+	return true
+}
+
+func TestCarrierOrderMatchesErrorsAs(t *testing.T) {
+	first := NewWithReason(valueReason(1), "first", nil)
+	second := NewWithReason(&testReason{"SECOND", "v2", code.Code_INTERNAL}, "second", nil)
+	miss := errors.New("missing")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"nil", nil},
+		{"miss", fmt.Errorf("wrapped: %w", miss)},
+		{"value", valueReason(1)},
+		{"outer", WrapWithReason(second, first, "outer", nil)},
+		{"custom match before unwrap", fmt.Errorf("wrapped: %w", &asWrapper{second, first})},
+		{"custom miss then unwrap", &asWrapper{first, nil}},
+		{"join depth first", errors.Join(errors.Join(miss, first), second)},
+		{"wrapped join", fmt.Errorf("wrapped: %w", errors.Join(miss, second, first))},
+		{"separate carriers", errors.Join(&testCodeCarrier{}, &testReasonCarrier{}, first)},
+		{"typed nil first", errors.Join((*Error)(nil), first)},
+		{"wrapped typed nil", fmt.Errorf("wrapped: %w", (*Error)(nil))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCarrier[CodeCarrier](t, tc.err)
+			checkCarrier[ReasonCarrier](t, tc.err)
+		})
+	}
+}
+
+func checkCarrier[T comparable](t *testing.T, err error) {
+	t.Helper()
+	var want T
+	ok := errors.As(err, &want) && !isNilCarrier(want)
+	got, matched := asCarrier[T](err)
+	if matched != ok || (ok && got != want) {
+		t.Fatalf("got (%T, %v), want (%T, %v)", got, matched, want, ok)
+	}
+}
+
+type countingCarrier struct {
+	valueReason
+	calls int
+}
+
+func (c *countingCarrier) Reason() string {
+	c.calls++
+	return c.valueReason.Reason()
+}
+
+func TestReasonOfReadsReasonOnce(t *testing.T) {
+	c := &countingCarrier{}
+	if reason, _, _, ok := ReasonOf(c); !ok || reason != "NOT_FOUND" || c.calls != 1 {
+		t.Fatalf("got reason=%q ok=%v calls=%d, want NOT_FOUND, true, 1", reason, ok, c.calls)
+	}
+}
+
+func TestClassificationStopsAtFirstCarrier(t *testing.T) {
+	inner := NewWithReason(valueReason(1), "missing", nil)
+	outer := WrapInternal(inner, "service")
+	if IsCode(outer, inner.Code()) || IsReason(outer, inner) {
+		t.Fatal("a mismatched code or empty reason must not fall through to the cause")
+	}
+	if _, _, _, ok := ReasonOf(outer); ok {
+		t.Fatal("expected empty outer reason to mask inner reason")
+	}
+	if !IsReason(outer, &testReason{}) {
+		t.Fatal("IsReason should still compare an explicitly empty reason and domain")
+	}
+	if IsReason(inner, &testReason{reason: inner.Reason(), domain: "different"}) {
+		t.Fatal("a matching reason alone is insufficient")
+	}
+}
+
+type sliceCarrier []string
+
+func (sliceCarrier) Error() string               { return "slice" }
+func (sliceCarrier) Code() code.Code             { return code.Code_INTERNAL }
+func (sliceCarrier) Reason() string              { return "SLICE" }
+func (sliceCarrier) Domain() string              { return "test" }
+func (sliceCarrier) Metadata() map[string]string { return nil }
+
+func TestNonComparableCarrier(t *testing.T) {
+	var typedNil sliceCarrier
+	if NewWithReason(typedNil, "", nil).Code() != code.Code_UNKNOWN ||
+		IsReason(sliceCarrier{}, typedNil) {
+		t.Fatal("typed-nil reasons must be rejected")
+	}
+	for _, err := range []error{typedNil, errors.Join(typedNil, sliceCarrier{})} {
+		if _, ok := CodeOf(err); ok {
+			t.Fatal("accepted typed-nil code carrier")
+		}
+		if _, _, _, ok := ReasonOf(err); ok {
+			t.Fatal("accepted typed-nil reason carrier")
+		}
+	}
+	if !IsCode(sliceCarrier{}, code.Code_INTERNAL) || !IsReason(sliceCarrier{}, sliceCarrier{}) {
+		t.Fatal("non-nil slice should match")
+	}
+}
+
+func TestReasonMetadataSnapshots(t *testing.T) {
+	for _, meta := range []map[string]string{nil, {}} {
+		err := NewWithReason(valueReason(1), "", meta)
+		_, _, got, ok := ReasonOf(err)
+		if !ok || (got == nil) != (meta == nil) || (err.Metadata() == nil) != (meta == nil) {
+			t.Fatalf("metadata nilness changed: input=%#v output=%#v", meta, got)
+		}
+	}
+
+	err := NewWithReason(valueReason(1), "", map[string]string{"key": "original"})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_, _, got, ok := ReasonOf(err)
+			if !ok || got["key"] != "original" {
+				t.Error("expected independent snapshots")
+				return
+			}
+			got["key"] = "changed"
+		})
+	}
+	wg.Wait()
+	if err.Metadata()["key"] != "original" {
+		t.Fatal("snapshot modified the source")
+	}
+}
+
+func TestSingleChainLookupAllocations(t *testing.T) {
+	base := NewWithReason(valueReason(1), "missing", nil)
+	miss := errors.New("miss")
+	for _, err := range []error{
+		base, fmt.Errorf("wrapped: %w", base), valueReason(1),
+		miss, fmt.Errorf("wrapped: %w", miss),
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			CodeOf(err)
+			IsCode(err, code.Code_NOT_FOUND)
+			ReasonOf(err)
+			IsReason(err, valueReason(1))
+		})
+		if allocs != 0 {
+			t.Errorf("%T: got %v allocations, want none", err, allocs)
+		}
 	}
 }

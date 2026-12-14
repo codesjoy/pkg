@@ -74,8 +74,29 @@ func main() {
 - `IsCode` / `IsReason` / `CodeOf` / `ReasonOf`: perform business classification checks.
 - `errors.Is`: use for instance/cause chain matching, not for code/reason semantic matching.
 
-## Testing
+## Matching and metadata
+
+Code and reason lookups independently select the **first** `CodeCarrier` or
+`ReasonCarrier` in `errors.As` order. This includes custom `As` methods and
+the branches of `errors.Join`. A typed-nil carrier stops the search and is
+rejected. A different code or an empty reason does not restart the search
+at the next error. For example, `WrapInternal(NotFound("missing"), "get")`
+matches `INTERNAL`, not `NOT_FOUND`.
+
+`IsReason` compares reason and domain, not code or metadata. `ReasonOf`
+reports `ok=false` for an empty reason. Constructors snapshot the input map;
+`Metadata()` and `ReasonOf` return independent copies, preserving the
+distinction between `nil` and a non-nil empty map. Use `IsReason` when you only
+need a classification check, to avoid copying metadata.
+
+## Testing and benchmarks
 
 ```bash
 go test ./...
+go test -race ./...
+GOWORK=off go test -run='^$' -bench=. -benchmem -cpu=1 -count=8 -benchtime=100ms ./...
 ```
+
+`BenchmarkInspect` measures lookup on prebuilt errors. `BenchmarkMetadata`
+separates input snapshots from reads, and `BenchmarkError` formats the same
+chain repeatedly without rebuilding it.

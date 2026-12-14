@@ -20,22 +20,19 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/code"
 )
 
-// IsCode reports whether err or a wrapped error carries target code.
+// IsCode reports whether the first CodeCarrier in err's tree carries target.
 func IsCode(err error, target code.Code) bool {
-	carrier, ok := asCodeCarrier(err)
-	if !ok {
-		return false
-	}
-	return carrier.Code() == target
+	carrier, ok := asCarrier[CodeCarrier](err)
+	return ok && carrier.Code() == target
 }
 
-// IsReason reports whether err or a wrapped error carries target reason.
+// IsReason compares the first ReasonCarrier's reason and domain with target.
 func IsReason(err error, target Reason) bool {
-	if isNilReason(target) {
+	if isNilCarrier(target) {
 		return false
 	}
 
-	carrier, ok := asReasonCarrier(err)
+	carrier, ok := asCarrier[ReasonCarrier](err)
 	if !ok {
 		return false
 	}
@@ -43,45 +40,60 @@ func IsReason(err error, target Reason) bool {
 	return carrier.Reason() == target.Reason() && carrier.Domain() == target.Domain()
 }
 
-// CodeOf returns the canonical code carried by err or a wrapped error.
+// CodeOf returns the canonical code of the first CodeCarrier in err's tree.
 func CodeOf(err error) (code.Code, bool) {
-	carrier, ok := asCodeCarrier(err)
+	carrier, ok := asCarrier[CodeCarrier](err)
 	if !ok {
 		return code.Code_UNKNOWN, false
 	}
 	return carrier.Code(), true
 }
 
-// ReasonOf returns reason metadata carried by err or a wrapped error.
+// ReasonOf returns the first ReasonCarrier's reason, domain and a metadata copy.
+// An empty reason on that carrier is not a match, even if a deeper one is set.
 func ReasonOf(err error) (reason string, domain string, metadata map[string]string, ok bool) {
-	carrier, ok := asReasonCarrier(err)
+	carrier, ok := asCarrier[ReasonCarrier](err)
 	if !ok {
 		return "", "", nil, false
 	}
-	if carrier.Reason() == "" {
+	reason = carrier.Reason()
+	if reason == "" {
 		return "", "", nil, false
 	}
-	return carrier.Reason(), carrier.Domain(), cloneMetadata(carrier.Metadata()), true
+	domain = carrier.Domain()
+	metadata = carrier.Metadata()
+	if _, own := carrier.(*Error); !own {
+		// Only Error.Metadata guarantees a defensive copy.
+		metadata = snapshotMetadata(metadata)
+	}
+	return reason, domain, metadata, true
 }
 
-func asCodeCarrier(err error) (CodeCarrier, bool) {
-	if err == nil {
-		return nil, false
+// asCarrier follows errors.As order, including stopping at a typed-nil match.
+// Only the fallback needs an addressable (escaping) target.
+func asCarrier[T any](err error) (T, bool) {
+	var zero T
+	for err != nil {
+		if carrier, ok := err.(T); ok {
+			return carrier, validCarrier(carrier)
+		}
+		switch w := err.(type) {
+		case interface{ As(any) bool }, interface{ Unwrap() []error }:
+			var target T
+			ok := errors.As(err, &target)
+			return target, ok && validCarrier(target)
+		case interface{ Unwrap() error }:
+			err = w.Unwrap()
+		default:
+			return zero, false
+		}
 	}
-	var carrier CodeCarrier
-	if !errors.As(err, &carrier) || isNilCarrier(carrier) {
-		return nil, false
-	}
-	return carrier, true
+	return zero, false
 }
 
-func asReasonCarrier(err error) (ReasonCarrier, bool) {
-	if err == nil {
-		return nil, false
+func validCarrier(carrier any) bool {
+	if e, ok := carrier.(*Error); ok {
+		return e != nil
 	}
-	var carrier ReasonCarrier
-	if !errors.As(err, &carrier) || isNilCarrier(carrier) {
-		return nil, false
-	}
-	return carrier, true
+	return !isNilCarrier(carrier)
 }

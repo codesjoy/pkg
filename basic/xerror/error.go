@@ -17,7 +17,9 @@
 package xerror
 
 import (
+	"maps"
 	"reflect"
+	"strings"
 
 	"google.golang.org/genproto/googleapis/rpc/code"
 )
@@ -66,20 +68,17 @@ func New(c code.Code, message string) *Error {
 
 // NewWithReason creates a new Error from Reason and message.
 func NewWithReason(r Reason, message string, metadata map[string]string) *Error {
-	if isNilReason(r) {
-		return &Error{
-			code:     code.Code_UNKNOWN,
-			message:  message,
-			metadata: cloneMetadata(metadata),
-		}
+	c := code.Code_UNKNOWN
+	var reason, domain string
+	if !isNilCarrier(r) {
+		c, reason, domain = r.Code(), r.Reason(), r.Domain()
 	}
-
 	return &Error{
-		code:     r.Code(),
-		reason:   r.Reason(),
-		domain:   r.Domain(),
+		code:     c,
+		reason:   reason,
+		domain:   domain,
 		message:  message,
-		metadata: cloneMetadata(metadata),
+		metadata: snapshotMetadata(metadata),
 	}
 }
 
@@ -99,15 +98,59 @@ func WrapWithReason(err error, r Reason, message string, metadata map[string]str
 	return e
 }
 
+const messageSeparator = ": "
+
 // Error returns the display message for the error.
 func (e *Error) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.message == "" {
-		return e.fallbackMessage()
+	if e.cause == nil {
+		if e.message == "" {
+			return e.code.String()
+		}
+		return e.message
 	}
-	return e.messageWithCause(e.message)
+	if next, ok := e.cause.(*Error); ok && next != nil && next.cause != nil {
+		return e.chainMessage()
+	}
+	if e.message == "" {
+		return e.cause.Error()
+	}
+	return e.message + messageSeparator + e.cause.Error()
+}
+
+// Size the prefix first, then write it once instead of copying every suffix.
+// Only traverse our own wrappers: the terminal error controls its own text.
+func (e *Error) chainMessage() string {
+	var tail error = e
+	size := 0
+	for {
+		cur, ok := tail.(*Error)
+		if !ok || cur == nil || cur.cause == nil {
+			break
+		}
+		if cur.message != "" {
+			size += len(cur.message) + len(messageSeparator)
+		}
+		tail = cur.cause
+	}
+	suffix := tail.Error()
+	if size == 0 {
+		return suffix
+	}
+
+	var b strings.Builder
+	b.Grow(size + len(suffix))
+	for cur := e; cur != nil && cur.cause != nil; {
+		if cur.message != "" {
+			b.WriteString(cur.message)
+			b.WriteString(messageSeparator)
+		}
+		cur, _ = cur.cause.(*Error)
+	}
+	b.WriteString(suffix)
+	return b.String()
 }
 
 // Unwrap returns the wrapped error.
@@ -155,22 +198,18 @@ func (e *Error) Metadata() map[string]string {
 	if e == nil {
 		return nil
 	}
-	return cloneMetadata(e.metadata)
+	return maps.Clone(e.metadata)
 }
 
-func cloneMetadata(src map[string]string) map[string]string {
+// Size external snapshots by entry count. Cloning a sparse caller-owned map
+// directly can retain its entire backing capacity for the error's lifetime.
+func snapshotMetadata(src map[string]string) map[string]string {
 	if src == nil {
 		return nil
 	}
 	dst := make(map[string]string, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
+	maps.Copy(dst, src)
 	return dst
-}
-
-func isNilReason(r Reason) bool {
-	return isNilCarrier(r)
 }
 
 func isNilCarrier(carrier any) bool {
@@ -185,18 +224,4 @@ func isNilCarrier(carrier any) bool {
 	default:
 		return false
 	}
-}
-
-func (e *Error) fallbackMessage() string {
-	if e.cause != nil {
-		return e.cause.Error()
-	}
-	return e.code.String()
-}
-
-func (e *Error) messageWithCause(message string) string {
-	if e.cause == nil {
-		return message
-	}
-	return message + ": " + e.cause.Error()
 }

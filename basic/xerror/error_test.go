@@ -17,6 +17,8 @@ package xerror
 import (
 	"errors"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"google.golang.org/genproto/googleapis/rpc/code"
@@ -261,5 +263,66 @@ func TestNilReceiver(t *testing.T) {
 	}
 	if err.Metadata() != nil {
 		t.Fatalf("nil receiver Metadata() should return nil, got %#v", err.Metadata())
+	}
+}
+
+type dynamicCause struct{ calls int }
+
+func (c *dynamicCause) Error() string {
+	c.calls++
+	return strconv.Itoa(c.calls)
+}
+
+func (*dynamicCause) Unwrap() error { return errors.New("hidden") }
+
+func TestErrorChainMessage(t *testing.T) {
+	unknown := code.Code(12345)
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"leaf", NotFound("missing"), "missing"},
+		{"empty leaf", NotFound(""), "NOT_FOUND"},
+		{"unknown code", New(unknown, ""), unknown.String()},
+		{"empty cause", errors.New(""), ""},
+		{"typed nil", (*Error)(nil), ""},
+		{"joined", errors.Join(errors.New("a"), errors.New("b")), "a\nb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := WrapInternal(WrapInternal(WrapInternal(tc.cause, "inner"), ""), "outer")
+			if got, want := err.Error(), "outer: inner: "+tc.want; got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestErrorChainDynamicCause(t *testing.T) {
+	cause := &dynamicCause{}
+	err := WrapInternal(WrapInternal(cause, "inner"), "outer")
+	for _, want := range []string{"outer: inner: 1", "outer: inner: 2"} {
+		if got := err.Error(); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+	if cause.calls != 2 {
+		t.Fatalf("called cause.Error %d times, want 2", cause.calls)
+	}
+}
+
+func TestDeepChain(t *testing.T) {
+	const depth = 4096
+	leaf := NotFound("missing")
+	empty, full := leaf, leaf
+	for range depth {
+		empty = WrapInternal(empty, "")
+		full = WrapInternal(full, "get")
+	}
+	if empty.Error() != "missing" || full.Error() != strings.Repeat("get: ", depth)+"missing" {
+		t.Fatal("invalid deep chain message")
+	}
+	if allocs := testing.AllocsPerRun(10, func() { _ = full.Error() }); allocs > 1 {
+		t.Fatalf("got %v allocations, want at most one", allocs)
 	}
 }

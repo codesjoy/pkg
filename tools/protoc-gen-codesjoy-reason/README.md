@@ -69,12 +69,24 @@ For enums marked with `(codesjoy.reason.v1.default_reason)`, the plugin generate
 These methods are directly compatible with
 `github.com/codesjoy/pkg/basic/xerror` (`xerror.Reason` interface).
 
-## Testing
+A declared value without a `code` annotation is mapped to `Code_UNKNOWN`.
+An undeclared numeric value is a map miss: `Reason()` returns `""` and
+`Code()` returns the zero value (`Code_OK`). `Domain()` always returns the
+proto package. Files with no annotated enums produce no reason file.
+
+## Testing and benchmarks
 
 ```bash
 go test ./...
 go test -race ./...
+GOWORK=off go test -run='^$' -bench=. -benchmem -cpu=1 -count=8 -benchtime=100ms ./...
+(cd example && GOWORK=off go test -bench=. -benchmem ./...)
 ```
+
+`BenchmarkGenerate` reuses parsed descriptors with fresh output per iteration.
+`Emit` measures generation alone; `Response` includes Go parsing and formatting
+by `protogen`. The example benchmarks generated methods on known and unknown
+enum numbers.
 
 ## Example
 
