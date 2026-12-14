@@ -15,7 +15,9 @@
 package xgorm
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"path/filepath"
 	"testing"
@@ -23,14 +25,20 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 	"gorm.io/plugin/dbresolver"
 	"gorm.io/sharding"
+
+	tracerplugin "github.com/codesjoy/pkg/basic/xgorm/plugin/tracer"
 )
 
 type ShardingOrder struct {
@@ -255,17 +263,227 @@ func TestWithLoggerConfig(t *testing.T) {
 }
 
 func TestWithSlogLogger(t *testing.T) {
-	cfg := DefaultConfig()
-	customLogger := slog.Default()
+	customLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// First set logger config
-	WithLoggerConfig(gormlogger.Warn, 100*time.Millisecond, false)(cfg)
+	t.Run("WithLoggerConfig before WithSlogLogger", func(t *testing.T) {
+		cfg := DefaultConfig()
+		WithLoggerConfig(gormlogger.Warn, 100*time.Millisecond, true)(cfg)
+		WithSlogLogger(customLogger)(cfg)
 
-	// Then set custom slog logger
-	opt := WithSlogLogger(customLogger)
-	opt(cfg)
+		assert.Same(t, customLogger, cfg.Logger.config.Logger)
+		assert.Equal(t, gormlogger.Warn, cfg.Logger.config.LogLevel)
+		assert.True(t, cfg.Logger.config.IgnoreRecordNotFoundError)
+	})
 
-	assert.Same(t, customLogger, cfg.Logger.config.Logger)
+	t.Run("WithSlogLogger before WithLoggerConfig preserves custom logger", func(t *testing.T) {
+		cfg := DefaultConfig()
+		WithSlogLogger(customLogger)(cfg)
+		WithLoggerConfig(gormlogger.Info, 250*time.Millisecond, true)(cfg)
+
+		assert.Same(t, customLogger, cfg.Logger.config.Logger)
+		assert.Equal(t, gormlogger.Info, cfg.Logger.config.LogLevel)
+		assert.Equal(t, 250*time.Millisecond, cfg.Logger.config.SlowThreshold)
+		assert.True(t, cfg.Logger.config.IgnoreRecordNotFoundError)
+	})
+
+	t.Run("WithSlogLogger nil falls back to slog.Default", func(t *testing.T) {
+		cfg := DefaultConfig()
+		WithSlogLogger(nil)(cfg)
+		assert.Same(t, slog.Default(), cfg.Logger.config.Logger)
+	})
+}
+
+func TestNew_IgnoresNilOption(t *testing.T) {
+	db, err := New(sqlite.Open(":memory:"), nil, WithDryRun(true), nil)
+	require.NoError(t, err)
+	assert.True(t, db.DryRun)
+}
+
+func TestWithQueryTimeout_Validation(t *testing.T) {
+	_, err := New(sqlite.Open(":memory:"), WithQueryTimeout(-time.Second))
+	assert.ErrorIs(t, err, ErrInvalidQueryTimeout)
+}
+
+func TestWithQueryTimeout_ShrinkAndAttribution(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	var lastAttrs map[string]slog.Value
+	logHandler := &testLogHandler{
+		logFunc: func(_ context.Context, _ slog.Level, _ string, attrs ...slog.Attr) {
+			lastAttrs = make(map[string]slog.Value, len(attrs))
+			for _, a := range attrs {
+				lastAttrs[a.Key] = a.Value
+			}
+		},
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "timeout.db")
+	db, err := New(
+		sqlite.Open(dbPath),
+		WithSlogLogger(slog.New(logHandler)),
+		WithLoggerConfig(gormlogger.Error, 200*time.Millisecond, true),
+		WithTracer(tp.Tracer("test")),
+		WithQueryTimeout(40*time.Millisecond),
+		WithMaxOpenConns(1),
+		WithMaxIdleConns(1),
+	)
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&ResolverUser{}))
+
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	defer func() { _ = sqlDB.Close() }()
+
+	t.Run("shrinks loose upstream deadline and attributes local_query_timeout", func(t *testing.T) {
+		lastAttrs = nil
+		// Exhaust the 1-connection pool so real sql.DB.QueryContext blocks until QueryTimeout (40ms).
+		heldConn, connErr := sqlDB.Conn(context.Background())
+		require.NoError(t, connErr)
+		defer func() { _ = heldConn.Close() }()
+
+		upstreamCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var u []ResolverUser
+		tx := db.WithContext(upstreamCtx).Find(&u)
+		require.ErrorIs(t, tx.Error, context.DeadlineExceeded)
+		// Upstream context itself must NOT be canceled, and statement context must be restored.
+		assert.NoError(t, upstreamCtx.Err())
+		assert.Equal(t, upstreamCtx, tx.Statement.Context)
+
+		assert.Equal(t, TimeoutSourceLocalQueryTimeout, lastAttrs["timeout_source"].String())
+
+		spans := recorder.Ended()
+		require.NotEmpty(t, spans)
+		lastSpan := spans[len(spans)-1]
+		assert.Equal(t, codes.Error, lastSpan.Status().Code)
+		var timeoutSrc string
+		for _, attr := range lastSpan.Attributes() {
+			if string(attr.Key) == "db.timeout.source" {
+				timeoutSrc = attr.Value.AsString()
+			}
+		}
+		assert.Equal(t, TimeoutSourceLocalQueryTimeout, timeoutSrc)
+	})
+
+	t.Run(
+		"preserves tighter upstream deadline without overriding and attributes upstream_deadline",
+		func(t *testing.T) {
+			lastAttrs = nil
+			cbName := "test:check_no_timeout_wrapper"
+			var sawNoTimeoutWrapper bool
+			require.NoError(
+				t,
+				db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+					_, hasWrapper := tx.Statement.Context.Value(queryTimeoutKey{}).(*queryTimeoutContext)
+					sawNoTimeoutWrapper = !hasWrapper
+				}),
+			)
+			defer func() { _ = db.Callback().Query().Remove(cbName) }()
+
+			heldConn, connErr := sqlDB.Conn(context.Background())
+			require.NoError(t, connErr)
+			defer func() { _ = heldConn.Close() }()
+
+			// Upstream budget (15ms) is tighter than local QueryTimeout (40ms).
+			upstreamCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+			defer cancel()
+
+			var u []ResolverUser
+			err := db.WithContext(upstreamCtx).Find(&u).Error
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.True(
+				t,
+				sawNoTimeoutWrapper,
+				"must not allocate child timeout wrapper when upstream deadline is tighter",
+			)
+			assert.Equal(t, TimeoutSourceUpstreamDeadline, lastAttrs["timeout_source"].String())
+		},
+	)
+
+	t.Run(
+		"sequential queries share parent budget without leaking per-query timer",
+		func(t *testing.T) {
+			cbName := "test:moderate_step"
+			require.NoError(
+				t,
+				db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+					select {
+					case <-time.After(20 * time.Millisecond):
+					case <-tx.Statement.Context.Done():
+						_ = tx.AddError(tx.Statement.Context.Err())
+					}
+				}),
+			)
+			defer func() { _ = db.Callback().Query().Remove(cbName) }()
+
+			// Parent budget is 200ms, per-SQL timeout is 40ms; three 20ms queries (60ms total > 40ms)
+			// must all succeed because each 40ms child timeout applies only to one SQL operation.
+			parentCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+
+			for i := 0; i < 3; i++ {
+				var list []ResolverUser
+				require.NoError(t, db.WithContext(parentCtx).Find(&list).Error)
+			}
+		},
+	)
+}
+
+func TestDetachContext(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	parentCtx, parentSpan := tp.Tracer("test").Start(parentCtx, "rpc.CreateOrder")
+	defer parentSpan.End()
+
+	detached, cancelDetached := DetachContext(parentCtx, 100*time.Millisecond)
+	defer cancelDetached()
+
+	// Cancel upstream RPC context immediately (simulating RPC handler return).
+	cancelParent()
+	require.ErrorIs(t, parentCtx.Err(), context.Canceled)
+
+	// Detached context must remain active, preserve the parent OTel span, and carry its own deadline.
+	assert.NoError(t, detached.Err())
+	_, hasDeadline := detached.Deadline()
+	assert.True(t, hasDeadline)
+	assert.Equal(
+		t,
+		parentSpan.SpanContext().SpanID(),
+		trace.SpanFromContext(detached).SpanContext().SpanID(),
+	)
+
+	noTimeoutCtx, cancelNoTimeout := DetachContext(context.TODO(), 0)
+	defer cancelNoTimeout()
+	assert.NoError(t, noTimeoutCtx.Err())
+	_, hasDeadline = noTimeoutCtx.Deadline()
+	assert.False(t, hasDeadline)
+}
+
+func TestWithTracer_ForwardOptions(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	db, err := New(
+		sqlite.Open(":memory:"),
+		WithTracer(tp.Tracer("test"), tracerplugin.WithRecordNotFoundError(true)),
+	)
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&ResolverUser{}))
+
+	var missing ResolverUser
+	err = db.First(&missing, 404).Error
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	spans := recorder.Ended()
+	require.NotEmpty(t, spans)
+	assert.Equal(t, codes.Error, spans[len(spans)-1].Status().Code)
 }
 
 func TestWithMeter(t *testing.T) {

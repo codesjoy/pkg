@@ -24,20 +24,13 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 	"gorm.io/plugin/dbresolver"
 	"gorm.io/sharding"
+
+	tracerplugin "github.com/codesjoy/pkg/basic/xgorm/plugin/tracer"
 )
 
 // Option is a function that configures a GORM instance.
 // It follows the functional options pattern for flexible configuration.
 type Option func(*Config)
-
-// ensureLoggerForOption lazily initializes cfg.Logger with sensible defaults
-// and returns the logger. Used by options that need to modify logger settings.
-func ensureLoggerForOption(cfg *Config) *Logger {
-	if cfg.Logger == nil {
-		cfg.Logger = NewLogger(nil, gormlogger.Info, 200*time.Millisecond, false)
-	}
-	return cfg.Logger
-}
 
 // newDBResolverRule creates a dbResolverRule with a defensive copy of the datas slice
 // to prevent accidental mutation of the caller's slice.
@@ -49,61 +42,37 @@ func newDBResolverRule(config dbresolver.Config, datas []any) dbResolverRule {
 }
 
 // WithLoggerConfig creates a GORM logger with the specified configuration.
-// This replaces the old WithLogger, WithLogLevel, and WithSlowThreshold options.
-//
-// Parameters:
-//   - level: The GORM log level (Silent, Error, Warn, Info)
-//   - slowThreshold: Duration threshold for slow query logging
-//   - ignoreNotFound: Whether to ignore gorm.ErrRecordNotFound errors
-//
-// Example:
-//
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithLoggerConfig(gormlogger.Info, 200*time.Millisecond, false),
-//	)
+// If WithSlogLogger was already applied, its custom *slog.Logger is preserved.
 func WithLoggerConfig(
 	level gormlogger.LogLevel,
 	slowThreshold time.Duration,
 	ignoreNotFound bool,
 ) Option {
 	return func(cfg *Config) {
-		cfg.Logger = NewLogger(slog.Default(), level, slowThreshold, ignoreNotFound)
+		var base *slog.Logger
+		if cfg.Logger != nil {
+			base = cfg.Logger.config.Logger
+		}
+		cfg.Logger = NewLogger(base, level, slowThreshold, ignoreNotFound)
 	}
 }
 
 // WithSlogLogger sets a custom slog.Logger for the GORM logger.
-// This is a convenience option for using a custom slog logger.
-//
-// Example:
-//
-//	customLogger := slog.New(myHandler)
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithSlogLogger(customLogger),
-//	    xgorm.WithLoggerConfig(gormlogger.Info, 200*time.Millisecond, false),
-//	)
+// Passing nil safely falls back to slog.Default().
 func WithSlogLogger(logger *slog.Logger) Option {
 	return func(cfg *Config) {
+		if logger == nil {
+			logger = slog.Default()
+		}
 		if cfg.Logger == nil {
 			cfg.Logger = NewLogger(logger, gormlogger.Info, 200*time.Millisecond, false)
 			return
 		}
-		ensureLoggerForOption(cfg).config.Logger = logger
+		cfg.Logger.config.Logger = logger
 	}
 }
 
 // WithMeter sets the OpenTelemetry meter for connection pool metrics.
-// This replaces the old WithMetrics option.
-//
-// Example:
-//
-//	meter := otel.Meter("github.com/codesjoy/pkg/basic/xgorm")
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithMeter(meter),
-//	)
-//	defer xgorm.CloseMetrics(db)
 func WithMeter(meter metric.Meter) Option {
 	return func(cfg *Config) {
 		cfg.Meter = meter
@@ -111,26 +80,31 @@ func WithMeter(meter metric.Meter) Option {
 	}
 }
 
-// WithTracer enables distributed tracing using OpenTelemetry.
-// The tracer will create spans for each database operation.
-//
-// Example:
-//
-//	tracer := otel.Tracer("github.com/codesjoy/pkg/basic/xgorm")
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithTracer(tracer),
-//	)
-func WithTracer(tracer trace.Tracer) Option {
+// WithTracer enables distributed tracing using OpenTelemetry, with optional tracer plugin options.
+func WithTracer(tracer trace.Tracer, opts ...tracerplugin.Option) Option {
+	copied := append([]tracerplugin.Option(nil), opts...)
 	return func(cfg *Config) {
 		cfg.Tracer = tracer
 		cfg.EnableTracer = true
+		cfg.tracerOptions = copied
+	}
+}
+
+// WithQueryTimeout configures a shrink-only maximum execution timeout per SQL operation.
+//
+// When > 0, each SQL operation runs under min(upstream_deadline, now + timeout):
+//   - If the incoming context already has a tighter deadline, it is reused directly with zero overhead.
+//   - If the incoming context has no deadline or a looser deadline, a child timeout context is
+//     derived for that single SQL operation, canceled immediately upon completion, and the
+//     original context is restored so sequential operations share the remaining parent budget cleanly.
+func WithQueryTimeout(timeout time.Duration) Option {
+	return func(cfg *Config) {
+		cfg.QueryTimeout = timeout
 	}
 }
 
 // WithDryRun enables GORM's dry run mode.
 // In dry run mode, SQL statements are not executed.
-// Useful for testing and debugging.
 func WithDryRun(enable bool) Option {
 	return func(cfg *Config) {
 		cfg.DryRun = enable
@@ -138,7 +112,6 @@ func WithDryRun(enable bool) Option {
 }
 
 // WithSkipDefaultTransaction disables GORM's default transaction mode.
-// When enabled, each write operation will run in its own transaction.
 func WithSkipDefaultTransaction(enable bool) Option {
 	return func(cfg *Config) {
 		cfg.SkipDefaultTransaction = enable
@@ -168,32 +141,13 @@ func WithConnMaxLifetime(seconds int) Option {
 }
 
 // WithGormLogger allows passing a pre-configured Logger instance directly.
-// This provides maximum flexibility for custom logger configurations.
-//
-// Example:
-//
-//	logger := xgorm.NewLogger(mySlogLogger, gormlogger.Warn, 100*time.Millisecond, true)
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithGormLogger(logger),
-//	)
 func WithGormLogger(logger *Logger) Option {
 	return func(cfg *Config) {
 		cfg.Logger = logger
 	}
 }
 
-// WithGormConfig allows passing a custom GORM config function.
-// This is useful for advanced GORM configurations not covered by other options.
-//
-// Example:
-//
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithGormConfig(func(cfg *gorm.Config) {
-//	        cfg.DisableForeignKeyConstraintWhenMigrating = true
-//	    }),
-//	)
+// WithGormConfig allows passing a custom GORM config mutator function.
 func WithGormConfig(fn func(*gorm.Config)) Option {
 	return func(cfg *Config) {
 		if fn == nil {
@@ -205,8 +159,6 @@ func WithGormConfig(fn func(*gorm.Config)) Option {
 
 // WithSharding enables table sharding for the specified tables.
 //
-// It uses gorm.io/sharding as the underlying plugin.
-//
 // Note: When sharding is enabled, PrepareStmt mode is not supported.
 func WithSharding(config sharding.Config, tables ...any) Option {
 	return func(cfg *Config) {
@@ -217,9 +169,7 @@ func WithSharding(config sharding.Config, tables ...any) Option {
 }
 
 // WithDBResolver registers a dbresolver routing rule.
-//
 // Multiple calls are supported and will be registered in order.
-// It uses gorm.io/plugin/dbresolver as the underlying plugin.
 func WithDBResolver(config dbresolver.Config, datas ...any) Option {
 	return func(cfg *Config) {
 		cfg.dbResolverRules = append(cfg.dbResolverRules, newDBResolverRule(config, datas))
@@ -227,7 +177,6 @@ func WithDBResolver(config dbresolver.Config, datas ...any) Option {
 }
 
 // WithDBResolverConnPool sets connection pool settings for all dbresolver pools.
-//
 // This option requires at least one WithDBResolver(...) rule.
 func WithDBResolverConnPool(
 	maxIdleConns int,

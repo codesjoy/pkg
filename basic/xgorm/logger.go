@@ -24,20 +24,24 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
+// Timeout attribution values recorded on context deadline/cancellation errors.
+const (
+	TimeoutSourceUpstreamDeadline  = "upstream_deadline"
+	TimeoutSourceLocalQueryTimeout = "local_query_timeout"
+	TimeoutSourceUpstreamCanceled  = "upstream_canceled"
+)
+
 // Logger implements gorm/logger.Interface using slog for structured logging.
 //
 // It provides GORM-compatible logging with support for:
 // - Configurable log levels (Silent, Error, Warn, Info)
+// - Lazy SQL formatting (only evaluates GORM's SQL Explain closure when a log entry will be emitted)
 // - Slow query detection with configurable threshold
 // - Optional filtering of gorm.ErrRecordNotFound errors
+// - Cold-path timeout attribution (distinguishing upstream budget exhaustion vs local query timeout)
 // - Thread-safe LogMode() that returns new instances
-//
-// Example:
-//
-//	logger := NewLogger(slog.Default(), gormlogger.Info, 200*time.Millisecond, false)
-//	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger})
 type Logger struct {
-	config *LoggerConfig
+	config LoggerConfig
 }
 
 // LoggerConfig holds configuration for the GORM logger.
@@ -59,16 +63,6 @@ type LoggerConfig struct {
 }
 
 // NewLogger creates a new GORM logger with slog support.
-//
-// Parameters:
-//   - logger: The slog logger to use (required)
-//   - logLevel: The GORM log level (Silent, Error, Warn, Info)
-//   - slowThreshold: Duration threshold for slow query logging
-//   - ignoreNotFound: Whether to ignore gorm.ErrRecordNotFound errors
-//
-// Example:
-//
-//	logger := NewLogger(slog.Default(), gormlogger.Info, 200*time.Millisecond, false)
 func NewLogger(
 	logger *slog.Logger,
 	logLevel gormlogger.LogLevel,
@@ -80,7 +74,7 @@ func NewLogger(
 	}
 
 	return &Logger{
-		config: &LoggerConfig{
+		config: LoggerConfig{
 			Logger:                    logger,
 			LogLevel:                  logLevel,
 			SlowThreshold:             slowThreshold,
@@ -93,9 +87,9 @@ func NewLogger(
 // This implements gorm/logger.Interface and ensures thread safety
 // by returning a new instance instead of modifying the existing one.
 func (l *Logger) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
-	newLogger := *l
-	newLogger.config = l.config.cloneWithLevel(level)
-	return &newLogger
+	cfg := l.config
+	cfg.LogLevel = level
+	return &Logger{config: cfg}
 }
 
 // Info logs a message at Info level.
@@ -114,40 +108,50 @@ func (l *Logger) Error(ctx context.Context, msg string, data ...any) {
 }
 
 // Trace logs SQL query execution with timing and error information.
-// This implements the core logging logic for GORM operations.
-func (l *Logger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
-	// Skip entirely when logger is in Silent mode.
+// The expensive SQL formatting closure fc is evaluated lazily only after level,
+// slow-threshold, and slog.Handler.Enabled checks pass.
+func (l *Logger) Trace(
+	ctx context.Context,
+	begin time.Time,
+	fc func() (string, int64),
+	err error,
+) {
 	if l.config.LogLevel <= gormlogger.Silent {
 		return
 	}
-	// Ensure we have a non-nil context for slog.
-	ctx = ensureContext(ctx)
-	// Extract the SQL string and affected row count from the closure.
-	sql, rows := fc()
+
 	elapsed := time.Since(begin)
-	// Decide the log level and message based on error and elapsed time.
 	level, msg, ok := l.traceDecision(elapsed, err)
 	if !ok {
 		return
 	}
-	// Emit a structured log entry with trace attributes.
-	l.config.Logger.LogAttrs(ctx, level, msg, l.buildTraceAttrs(ctx, elapsed, sql, rows, err)...)
-}
 
-// GetConfig returns the current logger configuration.
-// This is useful for inspection and testing.
-func (l *Logger) GetConfig() *LoggerConfig {
-	return l.config
-}
-
-// cloneWithLevel returns a shallow copy of LoggerConfig with the given log level.
-func (c *LoggerConfig) cloneWithLevel(level gormlogger.LogLevel) *LoggerConfig {
-	return &LoggerConfig{
-		Logger:                    c.Logger,
-		LogLevel:                  level,
-		SlowThreshold:             c.SlowThreshold,
-		IgnoreRecordNotFoundError: c.IgnoreRecordNotFoundError,
+	ctx = ensureContext(ctx)
+	slogLogger := l.slogLogger()
+	if !slogLogger.Enabled(ctx, level) {
+		return
 	}
+
+	var sql string
+	var rows int64
+	if fc != nil {
+		sql, rows = fc()
+	}
+	attrs := l.buildTraceAttrs(ctx, begin, elapsed, sql, rows, err)
+	slogLogger.LogAttrs(ctx, level, msg, attrs...)
+}
+
+// GetConfig returns a copy of the current logger configuration.
+func (l *Logger) GetConfig() *LoggerConfig {
+	cfg := l.config
+	return &cfg
+}
+
+func (l *Logger) slogLogger() *slog.Logger {
+	if l.config.Logger == nil {
+		return slog.Default()
+	}
+	return l.config.Logger
 }
 
 // log emits a structured log message if the current log level meets the minimum.
@@ -161,7 +165,12 @@ func (l *Logger) log(
 	if l.config.LogLevel < minLevel {
 		return
 	}
-	l.config.Logger.Log(ensureContext(ctx), level, msg, data...)
+	ctx = ensureContext(ctx)
+	slogLogger := l.slogLogger()
+	if !slogLogger.Enabled(ctx, level) {
+		return
+	}
+	slogLogger.Log(ctx, level, msg, data...)
 }
 
 // ensureContext returns a non-nil context, substituting context.Background() for nil.
@@ -173,22 +182,17 @@ func ensureContext(ctx context.Context) context.Context {
 }
 
 // traceDecision determines the slog level and message for a trace event.
-// It returns (level, message, true) when the event should be logged,
-// or (0, "", false) to suppress it.
 func (l *Logger) traceDecision(elapsed time.Duration, err error) (slog.Level, string, bool) {
 	switch {
-	// Log errors at Error level, unless ErrRecordNotFound is ignored.
 	case err != nil && l.config.LogLevel >= gormlogger.Error:
 		if l.config.IgnoreRecordNotFoundError && errors.Is(err, gorm.ErrRecordNotFound) {
 			return 0, "", false
 		}
 		return slog.LevelError, "sql query failed", true
-	// Log slow queries at Warn level when threshold is configured.
 	case elapsed > l.config.SlowThreshold &&
 		l.config.SlowThreshold > 0 &&
 		l.config.LogLevel >= gormlogger.Warn:
 		return slog.LevelWarn, "slow sql query", true
-	// Log all other queries at Info level.
 	case l.config.LogLevel >= gormlogger.Info:
 		return slog.LevelInfo, "sql query", true
 	default:
@@ -197,37 +201,100 @@ func (l *Logger) traceDecision(elapsed time.Duration, err error) (slog.Level, st
 }
 
 // buildTraceAttrs constructs structured logging attributes for a SQL trace event.
-// It always includes duration, sql, and rows; conditionally adds file, line, and error.
 func (l *Logger) buildTraceAttrs(
 	ctx context.Context,
+	begin time.Time,
 	elapsed time.Duration,
 	sql string,
 	rows int64,
 	err error,
 ) []slog.Attr {
-	// Pre-allocate a fixed-size array; only the first n elements are returned.
-	var attrs [6]slog.Attr
+	if err == nil {
+		var attrs [5]slog.Attr
+		n := fillBaseTraceAttrs(attrs[:], ctx, elapsed, sql, rows)
+		return attrs[:n]
+	}
+
+	var attrs [8]slog.Attr
+	n := fillBaseTraceAttrs(attrs[:], ctx, elapsed, sql, rows)
+	attrs[n] = slog.String("error", err.Error())
+	n++
+	source, budget, hasBudget := classifyContextTimeout(ctx, begin, err)
+	if source != "" {
+		attrs[n] = slog.String("timeout_source", source)
+		n++
+		if hasBudget {
+			attrs[n] = slog.Duration("ctx_budget", budget)
+			n++
+		}
+	}
+	return attrs[:n]
+}
+
+func fillBaseTraceAttrs(
+	dst []slog.Attr,
+	ctx context.Context,
+	elapsed time.Duration,
+	sql string,
+	rows int64,
+) int {
 	n := 0
-	attrs[n] = slog.Duration("duration", elapsed)
+	dst[n] = slog.Duration("duration", elapsed)
 	n++
-	attrs[n] = slog.String("sql", sql)
+	dst[n] = slog.String("sql", sql)
 	n++
-	attrs[n] = slog.Int64("rows", rows)
+	dst[n] = slog.Int64("rows", rows)
 	n++
 
-	// Append file and line from GORM context values if present.
 	if v, ok := ctx.Value("file").(string); ok {
-		attrs[n] = slog.String("file", v)
+		dst[n] = slog.String("file", v)
 		n++
 	}
 	if v, ok := ctx.Value("line").(int); ok {
-		attrs[n] = slog.Int("line", v)
+		dst[n] = slog.Int("line", v)
 		n++
 	}
-	// Append error message when the query failed.
-	if err != nil {
-		attrs[n] = slog.String("error", err.Error())
-		n++
+	return n
+}
+
+// classifyContextTimeout inspects a failed query's upstream context and error on the cold path
+// to distinguish upstream deadline exhaustion, local per-query timeout, and upstream cancellation.
+func classifyContextTimeout(
+	upstreamCtx context.Context,
+	begin time.Time,
+	err error,
+) (source string, budget time.Duration, hasBudget bool) {
+	if err == nil {
+		return "", 0, false
 	}
-	return attrs[:n]
+
+	isDeadline := errors.Is(err, context.DeadlineExceeded)
+	isCanceled := errors.Is(err, context.Canceled)
+	if !isDeadline && !isCanceled {
+		return "", 0, false
+	}
+
+	var upstreamErr error
+	if upstreamCtx != nil {
+		upstreamErr = upstreamCtx.Err()
+		if deadline, ok := upstreamCtx.Deadline(); ok {
+			hasBudget = true
+			if !begin.IsZero() {
+				budget = max(deadline.Sub(begin), 0)
+			}
+		}
+	}
+
+	switch {
+	case errors.Is(upstreamErr, context.Canceled):
+		return TimeoutSourceUpstreamCanceled, budget, hasBudget
+	case errors.Is(upstreamErr, context.DeadlineExceeded):
+		return TimeoutSourceUpstreamDeadline, budget, hasBudget
+	case isDeadline:
+		return TimeoutSourceLocalQueryTimeout, budget, hasBudget
+	case isCanceled:
+		return TimeoutSourceUpstreamCanceled, budget, hasBudget
+	default:
+		return "", 0, false
+	}
 }

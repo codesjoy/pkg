@@ -27,13 +27,6 @@ var (
 	// This typically occurs when a non-slice value is passed to functions expecting a slice.
 	ErrInvalidSliceType = errors.New("invalid slice type: must be a pointer to slice or map")
 
-	// ErrInvalidModel is returned when the model provided to GORM operations is invalid.
-	// This includes nil models, non-pointer models, or models with unsupported types.
-	ErrInvalidModel = errors.New("invalid model")
-
-	// ErrInvalidQuery is returned when the query parameters are invalid.
-	ErrInvalidQuery = errors.New("invalid query parameters")
-
 	// ErrNilMeter is returned when attempting to register metrics with a nil meter.
 	ErrNilMeter = errors.New("meter cannot be nil")
 
@@ -52,14 +45,17 @@ var (
 	ErrDBResolverNotConfigured = errors.New(
 		"dbresolver connection pool options require at least one dbresolver rule",
 	)
+
+	// ErrInvalidQueryTimeout is returned when a negative query timeout duration is configured.
+	ErrInvalidQueryTimeout = errors.New("query timeout cannot be negative")
 )
 
 // PaginationError represents errors related to pagination operations.
 // It wraps the underlying error and provides context about the pagination operation.
 type PaginationError struct {
-	// Operation is the pagination operation that failed (e.g., "count", "find", "offset")
+	// Operation is the pagination operation that failed (e.g., "count", "find", "model").
 	Operation string
-	// Err is the underlying error from the database or other source
+	// Err is the underlying error from the database or other source.
 	Err error
 }
 
@@ -84,44 +80,9 @@ func NewPaginationError(operation string, err error) *PaginationError {
 	}
 }
 
-// SliceElementError represents errors related to extracting elements from slices.
-// This occurs when converting slice pointers to model instances.
-type SliceElementError struct {
-	// Type is the actual type received
-	Type string
-	// Err is the underlying error
-	Err error
-}
-
-// Error implements the error interface.
-func (e *SliceElementError) Error() string {
-	if e.Err == nil {
-		return fmt.Sprintf("slice element error: invalid type %s", e.Type)
-	}
-	return fmt.Sprintf("slice element error for type %s: %s", e.Type, e.Err.Error())
-}
-
-// Unwrap returns the underlying error for use with errors.Is() and errors.As().
-func (e *SliceElementError) Unwrap() error {
-	return e.Err
-}
-
-// NewSliceElementError creates a new SliceElementError with the given type and underlying error.
-func NewSliceElementError(typ string, err error) *SliceElementError {
-	return &SliceElementError{
-		Type: typ,
-		Err:  err,
-	}
-}
-
 // IsInvalidSliceType checks if an error is or wraps ErrInvalidSliceType.
 func IsInvalidSliceType(err error) bool {
 	return errors.Is(err, ErrInvalidSliceType)
-}
-
-// IsInvalidModel checks if an error is or wraps ErrInvalidModel.
-func IsInvalidModel(err error) bool {
-	return errors.Is(err, ErrInvalidModel)
 }
 
 // IsPaginationError checks if an error is a PaginationError.

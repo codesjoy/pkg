@@ -61,34 +61,26 @@ func TestRegisterConnectionPoolMetrics_NilMeter(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNilMeter)
 }
 
-// TestRegisterConnectionPoolMetrics_NilDatabase tests that nil database returns error.
+// TestRegisterConnectionPoolMetrics_NilDatabase tests that nil database returns ErrNilDatabase.
 func TestRegisterConnectionPoolMetrics_NilDatabase(t *testing.T) {
-	// Create a non-nil meter to test nil database
-	sqlDB, err := sql.Open("sqlite3", ":memory:")
-	require.NoError(t, err)
-	defer sqlDB.Close()
-
-	// Create a mock meter - we can't test fully without a real meter, but we can test
-	// that nil database is checked. Since we can't create a real meter easily,
-	// we'll test that when meter is not nil, nil database errors
-	// For now, we expect ErrNilMeter first in the nil,nil case
-	reporter, err := RegisterConnectionPoolMetrics(nil, nil, nil)
+	meter := metricnoop.NewMeterProvider().Meter("test")
+	reporter, err := RegisterConnectionPoolMetrics(meter, nil, nil)
 
 	assert.Error(t, err)
 	assert.Nil(t, reporter)
-	assert.ErrorIs(t, err, ErrNilMeter) // Meter is checked first
+	assert.ErrorIs(t, err, ErrNilDatabase)
 }
 
 // TestRegisterConnectionPoolMetrics_DBError tests that DB errors are propagated.
 func TestRegisterConnectionPoolMetrics_DBError(t *testing.T) {
-	// Create a mock DB that returns an error
+	meter := metricnoop.NewMeterProvider().Meter("test")
 	db := &errorMockDB{}
 
-	reporter, err := RegisterConnectionPoolMetrics(nil, db, nil)
+	reporter, err := RegisterConnectionPoolMetrics(meter, db, nil)
 
 	assert.Error(t, err)
 	assert.Nil(t, reporter)
-	assert.ErrorIs(t, err, ErrNilMeter) // nil meter is checked first
+	assert.EqualError(t, err, "mock DB error")
 }
 
 // TestRegisterConnectionPoolMetrics_NilMeterTakesPrecedence tests nil meter is checked before nil DB.
@@ -237,16 +229,77 @@ func TestRegisterConnectionPoolMetrics_EmptyAttrs(t *testing.T) {
 func TestMetricsReporter_Stop_UnregisterError(t *testing.T) {
 	t.Parallel()
 
-	wantErr := errors.New("unregister failed")
-	registration := &stubRegistration{err: wantErr}
+	wantErr1 := errors.New("unregister failed 1")
+	wantErr2 := errors.New("unregister failed 2")
+	reg1 := &stubRegistration{err: wantErr1}
+	reg2 := &stubRegistration{err: wantErr2}
 	reporter := &MetricsReporter{
-		registered: []metric.Registration{registration},
+		registered: []metric.Registration{reg1, reg2},
 	}
 
 	err := reporter.Stop(context.Background())
+	require.ErrorIs(t, err, wantErr1)
+	require.ErrorIs(t, err, wantErr2)
+	assert.Equal(t, 1, reg1.calls)
+	assert.Equal(t, 1, reg2.calls)
 
-	require.ErrorIs(t, err, wantErr)
-	assert.Equal(t, 1, registration.calls)
+	// Calling Stop a second time must be an idempotent no-op.
+	require.NoError(t, reporter.Stop(context.Background()))
+	assert.Equal(t, 1, reg1.calls)
+	assert.Equal(t, 1, reg2.calls)
+}
+
+func BenchmarkObserveDBStats(b *testing.B) {
+	meter := metricnoop.NewMeterProvider().Meter("bench")
+	openConnections, _ := meter.Int64ObservableGauge("db.sql.pool.open_connections")
+	inUseConnections, _ := meter.Int64ObservableGauge("db.sql.pool.in_use_connections")
+	idleConnections, _ := meter.Int64ObservableGauge("db.sql.pool.idle_connections")
+	waitCount, _ := meter.Int64ObservableCounter("db.sql.pool.wait_count")
+	waitDuration, _ := meter.Int64ObservableCounter("db.sql.pool.wait_duration_ms")
+	maxIdleClosed, _ := meter.Int64ObservableCounter("db.sql.pool.max_idle_closed")
+	maxLifetimeClosed, _ := meter.Int64ObservableCounter("db.sql.pool.max_lifetime_closed")
+
+	noopObserver := &benchNoopObserver{}
+	opts := buildObserveOptions([]attribute.KeyValue{
+		attribute.String("db.name", "orders"),
+		attribute.String("db.system", "postgresql"),
+	})
+	stats := sql.DBStats{OpenConnections: 10, InUse: 4, Idle: 6}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		observeDBStats(
+			noopObserver,
+			stats,
+			opts,
+			openConnections,
+			inUseConnections,
+			idleConnections,
+			waitCount,
+			waitDuration,
+			maxIdleClosed,
+			maxLifetimeClosed,
+		)
+	}
+}
+
+type benchNoopObserver struct {
+	metricembedded.Observer
+}
+
+func (benchNoopObserver) ObserveFloat64(
+	metric.Float64Observable,
+	float64,
+	...metric.ObserveOption,
+) {
+}
+
+func (benchNoopObserver) ObserveInt64(
+	metric.Int64Observable,
+	int64,
+	...metric.ObserveOption,
+) {
 }
 
 func TestBuildObserveOptions(t *testing.T) {

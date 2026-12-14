@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -32,7 +34,6 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// TracerTestUser is a test model with explicit table name
 type TracerTestUser struct {
 	ID   uint `gorm:"primaryKey"`
 	Name string
@@ -40,9 +41,12 @@ type TracerTestUser struct {
 
 func TestNew(t *testing.T) {
 	plugin := New(nil)
-
 	assert.NotNil(t, plugin)
 	assert.NotNil(t, plugin.tracer)
+	assert.False(t, plugin.recordNotFoundError)
+
+	pluginWithOpt := New(nil, nil, WithRecordNotFoundError(true))
+	assert.True(t, pluginWithOpt.recordNotFoundError)
 }
 
 func TestNew_WithTracer(t *testing.T) {
@@ -58,274 +62,231 @@ func TestPlugin_Name(t *testing.T) {
 	assert.Equal(t, "otel-tracer", plugin.Name())
 }
 
-func TestPlugin_Initialize(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	assert.NoError(t, err)
-}
-
-func TestPlugin_Tracing_Integration(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	require.NoError(t, err)
-
-	// Create table
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(t, err)
-
-	// Perform various operations
-	user := TracerTestUser{Name: "Test User"}
-	err = db.Create(&user).Error
-	require.NoError(t, err)
-
-	var foundUser TracerTestUser
-	err = db.First(&foundUser, user.ID).Error
-	require.NoError(t, err)
-
-	err = db.Model(&user).Update("Name", "Updated").Error
-	require.NoError(t, err)
-
-	var users []TracerTestUser
-	err = db.Find(&users).Error
-	require.NoError(t, err)
-
-	// If we got here without panicking, the tracer is working
-	assert.True(t, true)
-}
-
-func TestPlugin_Tracing_WithError(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	require.NoError(t, err)
-
-	// Create table
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(t, err)
-
-	// Insert a user
-	user1 := TracerTestUser{ID: 1, Name: "User1"}
-	err = db.Create(&user1).Error
-	require.NoError(t, err)
-
-	// Try to create duplicate (should error)
-	user2 := TracerTestUser{ID: 1, Name: "User2"}
-	err = db.Create(&user2).Error
-	assert.Error(t, err)
-
-	// If we got here without panicking, error handling works
-	assert.True(t, true)
-}
-
-func TestPlugin_DeleteOperation(t *testing.T) {
+func TestPlugin_Tracing_CapturesSQLRowsAndRestoresContext(t *testing.T) {
 	provider, recorder := newTracerProvider()
 	defer func() { _ = provider.Shutdown(context.Background()) }()
 
-	plugin := New(provider.Tracer("test"))
+	tr := provider.Tracer("test")
+	plugin := New(tr)
+
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.Use(plugin))
 	require.NoError(t, db.AutoMigrate(&TracerTestUser{}))
 
-	user := TracerTestUser{Name: "Delete Me"}
-	require.NoError(t, db.Create(&user).Error)
-	require.NoError(t, db.Delete(&user).Error)
+	parentCtx, parentSpan := tr.Start(context.Background(), "rpc.GetUser")
+	defer parentSpan.End()
 
-	span := findSpanByName(recorder.Ended(), "gorm DELETE tracer_test_users")
-	require.NotNil(t, span)
-	assert.Equal(t, codes.Ok, span.Status().Code)
+	user := TracerTestUser{Name: "Alice"}
+	tx := db.WithContext(parentCtx).Create(&user)
+	require.NoError(t, tx.Error)
+	// Context on statement must be restored to parentCtx rather than holding the ended DB span.
+	assert.Equal(
+		t,
+		parentSpan.SpanContext().SpanID(),
+		trace.SpanFromContext(tx.Statement.Context).SpanContext().SpanID(),
+	)
+
+	var found TracerTestUser
+	require.NoError(t, db.WithContext(parentCtx).First(&found, user.ID).Error)
+	require.NoError(t, db.WithContext(parentCtx).Model(&user).Update("Name", "Updated").Error)
+	require.NoError(t, db.WithContext(parentCtx).Delete(&user).Error)
+
+	ended := recorder.Ended()
+
+	createSpan := findSpanByName(ended, "gorm CREATE tracer_test_users")
+	require.NotNil(t, createSpan)
+	assert.Equal(t, codes.Ok, createSpan.Status().Code)
+	assert.Equal(t, parentSpan.SpanContext().SpanID(), createSpan.Parent().SpanID())
+	assert.Contains(t, attrString(createSpan, "db.statement"), "INSERT INTO")
+	assert.Equal(t, int64(1), attrInt64(createSpan, "db.rows_affected"))
+
+	querySpan := findSpanByName(ended, "gorm QUERY tracer_test_users")
+	require.NotNil(t, querySpan)
+	assert.Contains(t, attrString(querySpan, "db.statement"), "SELECT")
+	assert.Equal(t, int64(1), attrInt64(querySpan, "db.rows_affected"))
+
+	updateSpan := findSpanByName(ended, "gorm UPDATE tracer_test_users")
+	require.NotNil(t, updateSpan)
+	assert.Contains(t, attrString(updateSpan, "db.statement"), "UPDATE")
+	assert.Equal(t, int64(1), attrInt64(updateSpan, "db.rows_affected"))
+
+	deleteSpan := findSpanByName(ended, "gorm DELETE tracer_test_users")
+	require.NotNil(t, deleteSpan)
+	assert.Contains(t, attrString(deleteSpan, "db.statement"), "DELETE")
+	assert.Equal(t, int64(1), attrInt64(deleteSpan, "db.rows_affected"))
 }
 
-func TestPlugin_DeleteCallbacks(t *testing.T) {
+func TestPlugin_RecordNotFoundPolicy(t *testing.T) {
+	t.Run("default ignores ErrRecordNotFound as span error", func(t *testing.T) {
+		provider, recorder := newTracerProvider()
+		defer func() { _ = provider.Shutdown(context.Background()) }()
+
+		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		require.NoError(t, err)
+		require.NoError(t, db.Use(New(provider.Tracer("test"))))
+		require.NoError(t, db.AutoMigrate(&TracerTestUser{}))
+
+		var missing TracerTestUser
+		err = db.First(&missing, 999).Error
+		require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+		span := findSpanByName(recorder.Ended(), "gorm QUERY tracer_test_users")
+		require.NotNil(t, span)
+		assert.Equal(t, codes.Ok, span.Status().Code)
+		assert.Empty(t, attrString(span, "db.error"))
+		assert.Equal(t, int64(0), attrInt64(span, "db.rows_affected"))
+		assert.Contains(t, attrString(span, "db.statement"), "SELECT")
+	})
+
+	t.Run("WithRecordNotFoundError marks ErrRecordNotFound as codes.Error", func(t *testing.T) {
+		provider, recorder := newTracerProvider()
+		defer func() { _ = provider.Shutdown(context.Background()) }()
+
+		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		require.NoError(t, err)
+		require.NoError(t, db.Use(New(provider.Tracer("test"), WithRecordNotFoundError(true))))
+		require.NoError(t, db.AutoMigrate(&TracerTestUser{}))
+
+		var missing TracerTestUser
+		err = db.First(&missing, 999).Error
+		require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+		span := findSpanByName(recorder.Ended(), "gorm QUERY tracer_test_users")
+		require.NotNil(t, span)
+		assert.Equal(t, codes.Error, span.Status().Code)
+		assert.Equal(t, gorm.ErrRecordNotFound.Error(), attrString(span, "db.error"))
+	})
+}
+
+func TestPlugin_EndSpanRecordsErrorAndTimeoutAttribution(t *testing.T) {
+	t.Run("regular database error", func(t *testing.T) {
+		provider, recorder := newTracerProvider()
+		defer func() { _ = provider.Shutdown(context.Background()) }()
+
+		plugin := New(provider.Tracer("test"))
+		db := &gorm.DB{
+			Config: &gorm.Config{Dialector: stubDialector{name: "sqlite"}},
+			Statement: &gorm.Statement{
+				Table:   "users",
+				Context: context.Background(),
+			},
+			Error: errors.New("delete failed"),
+		}
+		db.Statement.SQL.WriteString("DELETE FROM users WHERE id = ?")
+
+		plugin.startSpan(db, &opDelete)
+		plugin.endSpan(db, &opDelete)
+
+		span := findSpanByName(recorder.Ended(), "gorm DELETE users")
+		require.NotNil(t, span)
+		assert.Equal(t, codes.Error, span.Status().Code)
+		assert.Equal(t, "delete failed", span.Status().Description)
+		assert.Equal(t, "delete failed", attrString(span, "db.error"))
+		assert.Empty(t, attrString(span, "db.timeout.source"))
+	})
+
+	t.Run("upstream deadline exhausted", func(t *testing.T) {
+		provider, recorder := newTracerProvider()
+		defer func() { _ = provider.Shutdown(context.Background()) }()
+
+		plugin := New(provider.Tracer("test"))
+		upstreamCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		db := &gorm.DB{
+			Config: &gorm.Config{Dialector: stubDialector{name: "postgres"}},
+			Statement: &gorm.Statement{
+				Table:   "orders",
+				Context: upstreamCtx,
+			},
+		}
+		plugin.startSpan(db, &opQuery)
+		<-upstreamCtx.Done()
+		db.Error = upstreamCtx.Err()
+		plugin.endSpan(db, &opQuery)
+
+		span := findSpanByName(recorder.Ended(), "gorm QUERY orders")
+		require.NotNil(t, span)
+		assert.Equal(t, codes.Error, span.Status().Code)
+		assert.Equal(t, TimeoutSourceUpstreamDeadline, attrString(span, "db.timeout.source"))
+		assert.LessOrEqual(t, attrInt64(span, "db.context.budget_ms"), int64(25))
+	})
+
+	t.Run("local query timeout while upstream still valid", func(t *testing.T) {
+		provider, recorder := newTracerProvider()
+		defer func() { _ = provider.Shutdown(context.Background()) }()
+
+		plugin := New(provider.Tracer("test"))
+		upstreamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		db := &gorm.DB{
+			Config: &gorm.Config{Dialector: stubDialector{name: "postgres"}},
+			Statement: &gorm.Statement{
+				Table:   "orders",
+				Context: upstreamCtx,
+			},
+		}
+		plugin.startSpan(db, &opQuery)
+		db.Error = context.DeadlineExceeded
+		plugin.endSpan(db, &opQuery)
+
+		span := findSpanByName(recorder.Ended(), "gorm QUERY orders")
+		require.NotNil(t, span)
+		assert.Equal(t, codes.Error, span.Status().Code)
+		assert.Equal(t, TimeoutSourceLocalQueryTimeout, attrString(span, "db.timeout.source"))
+		assert.Greater(t, attrInt64(span, "db.context.budget_ms"), int64(5000))
+	})
+
+	t.Run("upstream canceled", func(t *testing.T) {
+		provider, recorder := newTracerProvider()
+		defer func() { _ = provider.Shutdown(context.Background()) }()
+
+		plugin := New(provider.Tracer("test"))
+		upstreamCtx, cancel := context.WithCancel(context.Background())
+
+		db := &gorm.DB{
+			Config: &gorm.Config{Dialector: stubDialector{name: "mysql"}},
+			Statement: &gorm.Statement{
+				Table:   "orders",
+				Context: upstreamCtx,
+			},
+		}
+		plugin.startSpan(db, &opQuery)
+		cancel()
+		db.Error = upstreamCtx.Err()
+		plugin.endSpan(db, &opQuery)
+
+		span := findSpanByName(recorder.Ended(), "gorm QUERY orders")
+		require.NotNil(t, span)
+		assert.Equal(t, TimeoutSourceUpstreamCanceled, attrString(span, "db.timeout.source"))
+	})
+}
+
+func TestPlugin_RawAndRowQueries(t *testing.T) {
 	provider, recorder := newTracerProvider()
 	defer func() { _ = provider.Shutdown(context.Background()) }()
 
-	plugin := New(provider.Tracer("test"))
-	db := &gorm.DB{
-		Config: &gorm.Config{Dialector: stubDialector{name: "sqlite"}},
-		Statement: &gorm.Statement{
-			Table:   "users",
-			Context: context.Background(),
-		},
-	}
-	db.Statement.SQL.WriteString("DELETE FROM users WHERE id = ?")
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Use(New(provider.Tracer("test"))))
+	require.NoError(t, db.AutoMigrate(&TracerTestUser{}))
 
-	plugin.beforeDelete(db)
-	plugin.afterDelete(db)
+	require.NoError(t, db.Create(&TracerTestUser{Name: "Test"}).Error)
+	require.NoError(t, db.Exec("SELECT 1").Error)
 
-	span := findSpanByName(recorder.Ended(), "gorm DELETE users")
-	require.NotNil(t, span)
-	assert.Equal(t, codes.Ok, span.Status().Code)
-	assert.Equal(t, "DELETE FROM users WHERE id = ?", attrString(span, "db.statement"))
-}
+	var count int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM tracer_test_users").Scan(&count).Error)
+	assert.Equal(t, int64(1), count)
 
-func TestPlugin_EndSpanRecordsError(t *testing.T) {
-	provider, recorder := newTracerProvider()
-	defer func() { _ = provider.Shutdown(context.Background()) }()
-
-	plugin := New(provider.Tracer("test"))
-	db := &gorm.DB{
-		Config: &gorm.Config{Dialector: stubDialector{name: "sqlite"}},
-		Statement: &gorm.Statement{
-			Table:   "users",
-			Context: context.Background(),
-		},
-		Error: errors.New("delete failed"),
-	}
-
-	plugin.startSpan(db, "DELETE")
-	plugin.endSpan(db, "DELETE")
-
-	span := findSpanByName(recorder.Ended(), "gorm DELETE users")
-	require.NotNil(t, span)
-	assert.Equal(t, codes.Error, span.Status().Code)
-	assert.Equal(t, "delete failed", span.Status().Description)
-	assert.Equal(t, "delete failed", attrString(span, "db.error"))
+	assert.NotNil(t, findSpanByName(recorder.Ended(), "gorm RAW"))
+	assert.NotNil(t, findSpanByName(recorder.Ended(), "gorm ROW"))
 }
 
 func TestPlugin_BuildSpanName(t *testing.T) {
-	tests := []struct {
-		name      string
-		operation string
-		table     string
-		want      string
-	}{
-		{"with table", "CREATE", "users", "gorm CREATE users"},
-		{"without table", "QUERY", "", "gorm QUERY"},
-		{"update with table", "UPDATE", "products", "gorm UPDATE products"},
-		{"delete with table", "DELETE", "orders", "gorm DELETE orders"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := buildSpanName(tt.operation, tt.table)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
-func TestPlugin_BuildAttributes(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	stmt := &gorm.Statement{
-		Table:   "tracer_test_users",
-		DB:      db,
-		Context: context.Background(),
-	}
-	stmt.SQL.WriteString("SELECT * FROM tracer_test_users")
-
-	mockDB := &gorm.DB{
-		Config:       db.Config,
-		Statement:    stmt,
-		RowsAffected: 5,
-	}
-
-	attrs := plugin.buildAttributes(mockDB, "CREATE")
-
-	// Check that we have expected attributes with proper value types.
-	attrMap := make(map[string]any)
-	for _, attr := range attrs {
-		switch attr.Key {
-		case "db.rows_affected":
-			attrMap[string(attr.Key)] = attr.Value.AsInt64()
-		default:
-			attrMap[string(attr.Key)] = attr.Value.AsString()
-		}
-	}
-
-	assert.Equal(t, "CREATE", attrMap["db.operation"])
-	assert.Equal(t, "sqlite", attrMap["db.system"])
-	assert.Equal(t, "tracer_test_users", attrMap["db.sql.table"])
-	assert.Equal(t, "SELECT * FROM tracer_test_users", attrMap["db.statement"])
-	assert.Equal(t, int64(5), attrMap["db.rows_affected"])
-}
-
-func TestPlugin_MultipleOperations(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	require.NoError(t, err)
-
-	// Create table
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(t, err)
-
-	// Perform multiple operations
-	for i := 0; i < 10; i++ {
-		user := TracerTestUser{Name: "User"}
-		err = db.Create(&user).Error
-		require.NoError(t, err)
-	}
-
-	var users []TracerTestUser
-	err = db.Find(&users).Error
-	require.NoError(t, err)
-
-	assert.Len(t, users, 10)
-}
-
-func TestPlugin_RawQuery(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	require.NoError(t, err)
-
-	// Create table
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(t, err)
-
-	// Perform raw query
-	err = db.Exec("SELECT 1").Error
-	require.NoError(t, err)
-
-	// If we got here without panicking, raw query tracing works
-	assert.True(t, true)
-}
-
-func TestPlugin_RowQuery(t *testing.T) {
-	plugin := New(nil)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	require.NoError(t, err)
-
-	// Create table
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(t, err)
-
-	// Insert test data
-	user := TracerTestUser{Name: "Test"}
-	err = db.Create(&user).Error
-	require.NoError(t, err)
-
-	// Perform row query
-	var count int64
-	err = db.Raw("SELECT COUNT(*) FROM tracer_test_users").Scan(&count).Error
-	require.NoError(t, err)
-
-	assert.Equal(t, int64(1), count)
+	assert.Equal(t, "gorm CREATE users", buildSpanName("CREATE", "users"))
+	assert.Equal(t, "gorm QUERY", buildSpanName("QUERY", ""))
 }
 
 func TestDBSystem(t *testing.T) {
@@ -340,7 +301,7 @@ func TestDBSystem(t *testing.T) {
 		{name: "mysql", dialector: "mysql", want: "mysql"},
 		{name: "sqlserver", dialector: "sqlserver", want: "mssql"},
 		{name: "custom", dialector: "clickhouse", want: "clickhouse"},
-		{name: "empty", dialector: "", want: "unknown_sql"},
+		{name: "empty", dialector: "  ", want: "unknown_sql"},
 	}
 
 	for _, tt := range tests {
@@ -357,9 +318,42 @@ func TestDBSystem(t *testing.T) {
 	assert.Equal(t, "unknown_sql", dbSystem(nil))
 }
 
-// Mock tracer for testing
-type mockTracer struct {
-	trace.Tracer
+func BenchmarkPlugin_Callback(b *testing.B) {
+	plugin := New(noop.NewTracerProvider().Tracer("bench"))
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(b, err)
+	require.NoError(b, db.Use(plugin))
+	require.NoError(b, db.AutoMigrate(&TracerTestUser{}))
+
+	user := TracerTestUser{Name: "Benchmark"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		current := user
+		current.ID = 0
+		_ = db.Create(&current).Error
+	}
+}
+
+func BenchmarkPlugin_StartEnd_Noop(b *testing.B) {
+	plugin := New(noop.NewTracerProvider().Tracer("bench"))
+	db := &gorm.DB{
+		Config: &gorm.Config{Dialector: stubDialector{name: "postgres"}},
+		Statement: &gorm.Statement{
+			Table:   "orders",
+			Context: context.Background(),
+		},
+	}
+	plugin.sysAttr = attribute.String("db.system", "postgresql")
+	plugin.hasSysAttr = true
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		plugin.startSpan(db, &opQuery)
+		plugin.endSpan(db, &opQuery)
+	}
 }
 
 func newTracerProvider() (*sdktrace.TracerProvider, *tracetest.SpanRecorder) {
@@ -389,57 +383,16 @@ func attrString(span sdktrace.ReadOnlySpan, key string) string {
 	return ""
 }
 
-func (m *mockTracer) Start(
-	ctx context.Context,
-	name string,
-	opts ...trace.SpanStartOption,
-) (context.Context, trace.Span) {
-	// Return a no-op span
-	return noop.NewTracerProvider().Tracer("mock").Start(ctx, name, opts...)
-}
-
-func TestPlugin_WithMockTracer(t *testing.T) {
-	mockTracer := &mockTracer{
-		Tracer: noop.NewTracerProvider().Tracer("mock"),
+func attrInt64(span sdktrace.ReadOnlySpan, key string) int64 {
+	if span == nil {
+		return -1
 	}
-	plugin := New(mockTracer.Tracer)
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-
-	err = db.Use(plugin)
-	require.NoError(t, err)
-
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(t, err)
-
-	user := TracerTestUser{Name: "Test"}
-	err = db.Create(&user).Error
-	require.NoError(t, err)
-
-	assert.True(t, true)
-}
-
-// Benchmark plugin operations
-func BenchmarkPlugin_Callback(b *testing.B) {
-	plugin := New(nil)
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(b, err)
-
-	err = db.Use(plugin)
-	require.NoError(b, err)
-
-	err = db.AutoMigrate(&TracerTestUser{})
-	require.NoError(b, err)
-
-	user := TracerTestUser{Name: "Benchmark"}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		current := user
-		current.ID = 0
-		_ = db.Create(&current).Error
+	for _, item := range span.Attributes() {
+		if string(item.Key) == key {
+			return item.Value.AsInt64()
+		}
 	}
+	return -1
 }
 
 type stubDialector struct {

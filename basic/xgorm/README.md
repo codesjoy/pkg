@@ -1,19 +1,17 @@
 # xgorm
 
-Enhanced GORM utilities with pagination, plugins, and more.
+Enhanced GORM utilities with session-safe pagination, RPC context timeout governance, OpenTelemetry observability, sharding, and multi-database routing.
 
 ## Features
 
-- **Pagination**: Built-in support for paginated queries with count tracking
-- **Transaction Integration**: Use `github.com/codesjoy/pkg/basic/transaction/gorm` for callback-first transactions
-- **Sharding**: Table sharding support powered by `gorm.io/sharding`
-- **Database Routing**: Multi-database read/write routing powered by `gorm.io/plugin/dbresolver`
-- **Plugins**:
-  - Structured logging with `log/slog`
-  - Metrics collection (query count, duration, errors)
-  - OpenTelemetry distributed tracing
-- **Error Handling**: Custom error types with proper wrapping
-- **Thread-Safe**: All operations are safe for concurrent use
+- **Pagination & Single-Row Helpers**: Session-isolated `WrapPageQuery` (supporting models, DTO projections, and `db.Table` map scans) and `FindOne` with zero-allocation cached reflection prototypes
+- **RPC Context Timeout Governance**: Shrink-only per-SQL execution cap (`WithQueryTimeout`), `DetachContext` for async/post-commit work, and zero-cost timeout attribution (`upstream_deadline` vs `local_query_timeout` vs `upstream_canceled`)
+- **Transaction Integration**: Seamless callback-first transactions via `github.com/codesjoy/pkg/basic/transaction/gorm`
+- **Sharding & Routing**: Table sharding powered by `gorm.io/sharding` and primary/replica routing powered by `gorm.io/plugin/dbresolver`
+- **Observability**:
+  - Structured `log/slog` GORM logger with lazy SQL formatting and slow-query detection
+  - OpenTelemetry connection pool metrics (`RegisterConnectionPoolMetrics` / `WithMeter`)
+  - OpenTelemetry distributed tracing (`plugin/tracer` / `WithTracer`)
 
 ## Installation
 
@@ -31,59 +29,78 @@ package main
 import (
     "log/slog"
     "time"
+
     "github.com/codesjoy/pkg/basic/xgorm"
-    gormlogger "gorm.io/gorm/logger"
+    "go.opentelemetry.io/otel"
     "gorm.io/driver/postgres"
+    gormlogger "gorm.io/gorm/logger"
 )
 
 func main() {
-    // Create GORM instance with plugins
     db, err := xgorm.New(
         postgres.Open("postgres://user:pass@localhost/db"),
         xgorm.WithSlogLogger(slog.Default()),
-        xgorm.WithLoggerConfig(gormlogger.Info, 200*time.Millisecond, false),
-        xgorm.WithMeter(meter), // meter from otel.Meter(...)
+        xgorm.WithLoggerConfig(gormlogger.Warn, 200*time.Millisecond, true),
+        xgorm.WithQueryTimeout(2*time.Second),
+        xgorm.WithMeter(otel.Meter("app")),
+        xgorm.WithTracer(otel.Tracer("app")),
     )
     if err != nil {
         panic(err)
     }
+    defer xgorm.CloseMetrics(db)
 
-    // Use db...
+    _ = db
 }
 ```
 
-### Pagination
+### Pagination & Single-Row Queries
 
 ```go
 type User struct {
     ID   uint
     Name string
+    Age  int
 }
 
-// Paginated query
+// Paginated query (does not mutate the passed *gorm.DB session in place)
 var users []User
-result, err := xgorm.WrapPageQuery(db, xgorm.PaginationParam{
-    Pagination: true,
-    Current:    1,
-    PageSize:   20,
-}, &users)
-
+result, err := xgorm.WrapPageQuery(
+    db.WithContext(ctx).Where("age >= ?", 18).Order("id ASC"),
+    xgorm.PaginationParam{
+        Pagination: true,
+        Current:    1,
+        PageSize:   20,
+    },
+    &users,
+)
 if err != nil {
     panic(err)
 }
+fmt.Printf("Total: %d, Page: %d, Size: %d\n", result.Total, result.Current, result.PageSize)
 
-fmt.Printf("Total: %d, Page: %d, Size: %d\n",
-    result.Total, result.Current, result.PageSize)
-```
+// DTO projection pagination keeps the explicit .Model(&User{}) table
+type UserSummary struct {
+    ID   uint
+    Name string
+}
+var summaries []UserSummary
+_, err = xgorm.WrapPageQuery(
+    db.WithContext(ctx).Model(&User{}).Select("id, name"),
+    xgorm.PaginationParam{Pagination: true, Current: 1, PageSize: 20},
+    &summaries,
+)
 
-### Count Only (No Data Fetch)
+// Count only (no data fetch)
+countRes, err := xgorm.WrapPageQuery(
+    db.WithContext(ctx),
+    xgorm.PaginationParam{OnlyCount: true},
+    &[]User{},
+)
 
-```go
-result, err := xgorm.WrapPageQuery(db, xgorm.PaginationParam{
-    OnlyCount: true,
-}, &[]User{})
-
-fmt.Printf("Total records: %d\n", result.Total)
+// Single record lookup: returns (false, nil) on gorm.ErrRecordNotFound
+var user User
+found, err := xgorm.FindOne(db.WithContext(ctx).Where("id = ?", 1), &user)
 ```
 
 ### Transaction Integration
@@ -91,88 +108,46 @@ fmt.Printf("Total records: %d\n", result.Total)
 ```go
 import (
     "context"
+
     "github.com/codesjoy/pkg/basic/transaction"
     gormtx "github.com/codesjoy/pkg/basic/transaction/gorm"
 )
 
 runner := gormtx.New(db)
 
-err := runner.Within(context.Background(), func(ctx context.Context) error {
-    if err := runner.DB(ctx).Create(&user).Error; err != nil {
+err := runner.Within(ctx, func(txCtx context.Context) error {
+    if err := runner.DB(txCtx).Create(&user).Error; err != nil {
         return err
     }
 
-    return transaction.AfterCommit(ctx, func(context.Context) error {
-        // Trigger follow-up work after the outer transaction commits.
+    return transaction.AfterCommit(txCtx, func(hookCtx context.Context) error {
+        // Detach from upstream RPC cancellation for best-effort post-commit cleanup
+        cleanCtx, cancel := xgorm.DetachContext(hookCtx, 500*time.Millisecond)
+        defer cancel()
+        _ = cleanCtx
         return nil
     })
 })
 ```
 
-### Finding a Single Record
+## Observability
 
-```go
-var user User
-found, err := xgorm.FindOne(db.Where("id = ?", 1), &user)
-if err != nil {
-    panic(err)
-}
+### Structured Logger (`xgorm.Logger`)
 
-if !found {
-    fmt.Println("User not found")
-} else {
-    fmt.Printf("Found user: %v\n", user)
-}
-```
+Configured directly on `gorm.Config` via `WithLoggerConfig` and `WithSlogLogger` (order-independent), or `WithGormLogger`:
 
-## Plugins
+- Evaluates GORM's SQL parameter interpolation lazily—fast queries under `Warn` / `Error` log levels incur zero SQL formatting overhead or allocations.
+- Automatically annotates failed context-timeout queries with `timeout_source` (`upstream_deadline`, `local_query_timeout`, or `upstream_canceled`) and remaining entry budget `ctx_budget`.
 
-### Logger Plugin
+### Connection Pool Metrics (`WithMeter`)
 
-Structured logging with slow query detection:
+Registers OpenTelemetry observable instruments over `sql.DBStats`:
+- Gauges: `db.sql.pool.open_connections`, `db.sql.pool.in_use_connections`, `db.sql.pool.idle_connections`
+- Counters: `db.sql.pool.wait_count`, `db.sql.pool.wait_duration_ms`, `db.sql.pool.max_idle_closed`, `db.sql.pool.max_lifetime_closed`
 
-```go
-loggerPlugin := logger.New(
-    slog.Default(),
-    slog.LevelInfo,
-    200,  // slow query threshold in milliseconds
-)
-db.Use(loggerPlugin)
-```
+Call `xgorm.CloseMetrics(db)` (or `reporter.Stop(ctx)`) during shutdown to unregister callbacks idempotently.
 
-Features:
-- Logs all database operations (CREATE, QUERY, UPDATE, DELETE, RAW)
-- Records SQL, table name, duration, rows affected
-- Warns on slow queries exceeding threshold
-- Error logging for failed operations
-
-### Metrics Plugin
-
-Track database operation metrics:
-
-```go
-metricPlugin := metric.New()
-db.Use(metricPlugin)
-
-// ... perform operations ...
-
-// Get metrics
-m := metricPlugin.Metrics()
-fmt.Printf("Total queries: %d\n", m.TotalQueryCount)
-fmt.Printf("Total errors: %d\n", m.TotalErrorCount)
-fmt.Printf("Total duration: %v\n", m.TotalDuration)
-fmt.Printf("CREATE count: %d\n", m.CreateQueryCount)
-```
-
-Metrics tracked:
-- Query count (total and per operation)
-- Error count (total and per operation)
-- Query duration (total and per operation)
-- Thread-safe with `Metrics()` returning a snapshot
-
-### Tracer Plugin
-
-Distributed tracing with OpenTelemetry:
+### Distributed Tracing (`plugin/tracer`)
 
 ```go
 import (
@@ -180,93 +155,31 @@ import (
     tracerplugin "github.com/codesjoy/pkg/basic/xgorm/plugin/tracer"
 )
 
-tracer := otel.Tracer("gorm")
-tracerPlugin := tracerplugin.New(tracer)
-db.Use(tracerPlugin)
-```
-
-Spans created for:
-- Each database operation
-- Includes attributes: operation type, table name, SQL statement
-- Records errors as span status
-
-## Configuration Options
-
-```go
 db, err := xgorm.New(
     dialector,
-    xgorm.WithSlogLogger(logger),
-    xgorm.WithLoggerConfig(gormlogger.Info, 100*time.Millisecond, false),
-
-    xgorm.WithTracer(tracer),
-    xgorm.WithMeter(meter),
-
-    xgorm.WithDryRun(false),
-    xgorm.WithSkipDefaultTransaction(false),
-
-    xgorm.WithMaxIdleConns(10),
-    xgorm.WithMaxOpenConns(100),
-    xgorm.WithConnMaxLifetime(3600),  // seconds
-
-    // Table sharding
-    xgorm.WithSharding(
-        sharding.Config{
-            ShardingKey:         "user_id",
-            NumberOfShards:      64,
-            PrimaryKeyGenerator: sharding.PKSnowflake,
-        },
-        &Order{},
-    ),
-
-    // Multi-database routing (global rule + table-specific rule)
-    xgorm.WithDBResolver(dbresolver.Config{
-        Sources:  []gorm.Dialector{postgres.Open(primaryDSN)},
-        Replicas: []gorm.Dialector{postgres.Open(replicaDSN)},
-    }),
-    xgorm.WithDBResolver(dbresolver.Config{
-        Sources:  []gorm.Dialector{postgres.Open(orderPrimaryDSN)},
-        Replicas: []gorm.Dialector{postgres.Open(orderReplicaDSN)},
-    }, &Order{}),
-    xgorm.WithDBResolverConnPool(
-        20,                 // max idle
-        200,                // max open
-        time.Hour,          // conn max lifetime
-        30*time.Minute,     // conn max idle time
+    xgorm.WithTracer(
+        otel.Tracer("gorm"),
+        // Optional: mark gorm.ErrRecordNotFound as codes.Error (default: false)
+        tracerplugin.WithRecordNotFoundError(false),
     ),
 )
 ```
 
-## Sharding & Multi-Database
+- Creates `SpanKindClient` spans recording `db.operation`, `db.system`, `db.sql.table`, `db.statement`, and `db.rows_affected` after SQL generation and execution, then restores `Statement.Context` cleanly.
+- By default, `gorm.ErrRecordNotFound` is **not** marked as `codes.Error` (consistent with OpenTelemetry database conventions, `xredis`, and `xmongo`).
+- On `context.DeadlineExceeded` / `context.Canceled`, records `codes.Error` (preserving tail-based error trace sampling) along with `db.timeout.source` and `db.context.budget_ms`.
 
-### Table Sharding
+## RPC Context Timeout & Propagation Best Practices
 
-```go
-db, err := xgorm.New(
-    postgres.Open(dsn),
-    xgorm.WithSharding(
-        sharding.Config{
-            ShardingKey:         "user_id",
-            NumberOfShards:      16,
-            PrimaryKeyGenerator: sharding.PKSnowflake,
-        },
-        &Order{},
-    ),
-)
-```
+1. **Shrink-Only Per-SQL Protection (`WithQueryTimeout`)**:
+   - Prefer `xgorm.WithQueryTimeout(2 * time.Second)` over GORM's `gorm.Config.DefaultContextTimeout`.
+   - Each SQL runs under `min(upstream_deadline, now + QueryTimeout)` with guaranteed timer cleanup and `Statement.Context` restoration. When the upstream RPC already has a tighter deadline (e.g., `150ms`), `xgorm` reuses the upstream context directly with zero allocations.
+2. **Diagnosing "Victim SQL" Timeouts**:
+   - If upstream gave `200ms`, earlier steps consumed `180ms`, and the final SQL normally needing `50ms` aborts at `20ms`, `Logger` and `Tracer` tag `timeout_source = "upstream_deadline"` and `ctx_budget = 20ms` (`db.context.budget_ms = 20`). Filter DB health alerts on `timeout_source == "local_query_timeout"` to avoid false database alarms when upstream budgets expire.
+3. **Async & Post-Commit Detachment (`DetachContext`)**:
+   - Never pass an RPC `ctx` or transaction `*gorm.DB` into a background `go func()`. Use `bgCtx, cancel := xgorm.DetachContext(ctx, 2*time.Second)` with the root `db.WithContext(bgCtx)` so trace correlation is preserved while parent RPC cancellation is detached. For guaranteed post-transaction events, use `basic/xevent/outbox` within the same transaction.
 
-### Multi-Database Read/Write Routing
-
-```go
-db, err := xgorm.New(
-    postgres.Open(primaryDSN),
-    xgorm.WithDBResolver(dbresolver.Config{
-        Sources:  []gorm.Dialector{postgres.Open(primaryDSN)},
-        Replicas: []gorm.Dialector{postgres.Open(replicaDSN)},
-    }),
-)
-```
-
-### Combine Sharding + DBResolver
+## Sharding & Multi-Database Routing
 
 ```go
 db, err := xgorm.New(
@@ -280,109 +193,34 @@ db, err := xgorm.New(
         Sources:  []gorm.Dialector{postgres.Open(primaryDSN)},
         Replicas: []gorm.Dialector{postgres.Open(replicaDSN)},
     }),
+    xgorm.WithDBResolverConnPool(20, 200, time.Hour, 30*time.Minute),
 )
 ```
 
 Notes:
 - Missing sharding key on sharded tables returns `sharding.ErrMissingShardingKey`.
-- `PrepareStmt=true` is not supported together with sharding.
-
-### Breaking Changes
-
-- Removed deprecated options: `WithLogger`, `WithLogLevel`, `WithSlowThreshold`, `WithMetrics`
-- Use `WithLoggerConfig` + `WithSlogLogger` for logging
-- Use `WithMeter` for OpenTelemetry metrics registration
+- `PrepareStmt=true` is not supported together with sharding (`ErrShardingPrepareStmtUnsupported`).
 
 ## Error Handling
 
-The package provides custom error types:
-
-```go
-import (
-    "github.com/codesjoy/pkg/basic/xgorm"
-    "errors"
-)
-
-// Check for specific errors
-result, err := xgorm.WrapPageQuery(db, pp, &users)
-if err != nil {
-    if xgorm.IsPaginationError(err) {
-        var pgErr *xgorm.PaginationError
-        errors.As(err, &pgErr)
-        fmt.Printf("Pagination failed in %s: %v\n",
-            pgErr.Operation, pgErr.Err)
-    }
-    if xgorm.IsInvalidSliceType(err) {
-        fmt.Println("Invalid slice type provided")
-    }
-}
-```
-
-Available error types:
-- `ErrInvalidSliceType` - Invalid input type
-- `ErrInvalidModel` - Invalid model
-- `PaginationError` - Pagination operation failed
+Available sentinel and structured errors:
+- `ErrInvalidSliceType` (`IsInvalidSliceType(err)`)
+- `PaginationError` (`IsPaginationError(err)`)
+- `ErrNilMeter`, `ErrNilDatabase`
+- `ErrShardingTablesRequired`, `ErrShardingPrepareStmtUnsupported`, `ErrDBResolverNotConfigured`
+- `ErrInvalidQueryTimeout`
 
 ## Testing
-
-Run unit tests:
 
 ```bash
 # From repository root
 make MODULES="basic/xgorm" test
-
 make MODULES="basic/xgorm" test.race
-
 make MODULES="basic/xgorm" coverage
 
-# Or run directly inside module
-cd basic/xgorm && GOWORK=off go test ./...
+# Benchmarks
+go test -run=^$ -bench=. -benchmem ./basic/xgorm/...
+
+# Docker-backed PostgreSQL integration tests
+cd basic/xgorm && GOWORK=off go test -tags=integration ./testing/integration -v
 ```
-
-Run integration tests (Docker-backed PostgreSQL):
-
-```bash
-cd basic/xgorm
-GOWORK=off go test -tags=integration ./testing/integration -v
-```
-
-Notes:
-- `make MODULES="basic/xgorm" test` remains unit-test focused.
-- Integration tests require Docker Desktop (or another compatible Docker daemon).
-- Integration suite covers pagination/transaction and PostgreSQL dbresolver + sharding routing scenarios.
-
-## Performance
-
-The package is optimized for performance:
-
-- Minimal allocations in hot paths
-- Thread-safe metrics with efficient RWMutex
-- Zero-cost abstraction for type-safe context
-- Efficient pagination with count optimization
-
-## Best Practices
-
-1. **Always handle errors**: All errors from `rowSliceElement` are now properly propagated
-2. **Use transactions**: For multi-step operations requiring atomicity, prefer `transaction/gorm.Within`
-3. **Set appropriate page sizes**: Default is 100, adjust based on your needs
-4. **Enable slow query logging**: Helps identify performance issues
-5. **Use `NoCount: true`** for large datasets when count is not needed
-6. **Reuse transaction contexts**: Pass the `Within` callback context through nested layers
-
-## Examples
-
-Runnable examples live under `examples/`:
-
-- `examples/postgres`: PostgreSQL example with `WrapPageQuery`, `transaction/gorm.Within`, and `FindOne`
-
-Run from `basic/xgorm/examples`:
-
-```bash
-GOWORK=off go run ./postgres
-```
-
-See `basic/xgorm/examples/README.md` for Docker setup and environment variables.
-
-## License
-
-See package root for license information.

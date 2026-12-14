@@ -14,13 +14,16 @@
 
 // Package tracer provides a GORM plugin for distributed tracing using OpenTelemetry.
 //
-// The tracer plugin creates OpenTelemetry spans for each database operation,
-// recording SQL queries, table names, operation types, and errors as span attributes.
+// The tracer plugin creates OpenTelemetry client spans for each database operation,
+// recording SQL queries, table names, operation types, affected rows, and timeout attribution.
 package tracer
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -29,33 +32,111 @@ import (
 	"gorm.io/gorm"
 )
 
-// Plugin is the GORM tracer plugin.
+// Timeout attribution values recorded on db.timeout.source when a query fails due to context cancellation/deadline.
+const (
+	TimeoutSourceUpstreamDeadline  = "upstream_deadline"
+	TimeoutSourceLocalQueryTimeout = "local_query_timeout"
+	TimeoutSourceUpstreamCanceled  = "upstream_canceled"
+)
+
+type opMeta struct {
+	name         string
+	beforeName   string
+	afterName    string
+	baseSpanName string
+	spanPrefix   string
+	opAttr       attribute.KeyValue
+	spanNames    sync.Map // map[string]string
+}
+
+func newOpMeta(op, suffix string) opMeta {
+	return opMeta{
+		name:         op,
+		beforeName:   "tracer:before_" + suffix,
+		afterName:    "tracer:after_" + suffix,
+		baseSpanName: "gorm " + op,
+		spanPrefix:   "gorm " + op + " ",
+		opAttr:       attribute.String("db.operation", op),
+	}
+}
+
+func (m *opMeta) spanName(table string) string {
+	if table == "" {
+		return m.baseSpanName
+	}
+	if len(table) > 128 {
+		return m.spanPrefix + table
+	}
+	if cached, ok := m.spanNames.Load(table); ok {
+		return cached.(string)
+	}
+	built := m.spanPrefix + table
+	m.spanNames.Store(table, built)
+	return built
+}
+
+var (
+	opCreate = newOpMeta("CREATE", "create")
+	opQuery  = newOpMeta("QUERY", "query")
+	opUpdate = newOpMeta("UPDATE", "update")
+	opDelete = newOpMeta("DELETE", "delete")
+	opRaw    = newOpMeta("RAW", "raw")
+	opRow    = newOpMeta("ROW", "row")
+
+	clientSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindClient)}
+)
+
+type spanStateKey struct{}
+
+type spanContext struct {
+	context.Context
+	origCtx    context.Context
+	begin      time.Time
+	span       trace.Span
+	startTable string
+}
+
+func (c *spanContext) Value(key any) any {
+	if key == (spanStateKey{}) {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+// Option configures a tracer Plugin.
+type Option func(*Plugin)
+
+// WithRecordNotFoundError controls whether gorm.ErrRecordNotFound sets the span status to codes.Error.
+// By default (false), empty query results are treated as normal database responses rather than DB errors.
+func WithRecordNotFoundError(enable bool) Option {
+	return func(p *Plugin) {
+		p.recordNotFoundError = enable
+	}
+}
+
+// Plugin is the GORM OpenTelemetry tracer plugin.
 type Plugin struct {
-	tracer trace.Tracer
+	tracer              trace.Tracer
+	recordNotFoundError bool
+	sysAttr             attribute.KeyValue
+	hasSysAttr          bool
 }
 
 // New creates a new tracer plugin.
-//
-// The tracer parameter should be an OpenTelemetry trace.Tracer.
-// If nil, a default tracer from the global provider will be used.
-//
-// Example:
-//
-//	import (
-//	    "go.opentelemetry.io/otel"
-//	    tracerplugin "github.com/codesjoy/pkg/basic/xgorm/plugin/tracer"
-//	)
-//
-//	tracer := otel.Tracer("gorm")
-//	tracerPlugin := tracerplugin.New(tracer)
-//	db.Use(tracerPlugin)
-func New(tracer trace.Tracer) *Plugin {
+// If tracer is nil, a default tracer from the global provider is used.
+func New(tracer trace.Tracer, opts ...Option) *Plugin {
 	if tracer == nil {
 		tracer = otel.Tracer("gorm")
 	}
-	return &Plugin{
+	p := &Plugin{
 		tracer: tracer,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	return p
 }
 
 // Name returns the name of the plugin.
@@ -64,221 +145,204 @@ func (p *Plugin) Name() string {
 }
 
 // Initialize registers before/after callbacks for each GORM operation type
-// (create, query, update, delete, raw, row) so that spans are started before
-// execution and ended after execution.
+// (create, query, update, delete, raw, row) and caches the normalized db.system attribute.
 func (p *Plugin) Initialize(db *gorm.DB) error {
-	// Register create callbacks.
-	if err := db.Callback().
-		Create().
-		Before("gorm:create").
-		Register("tracer:before_create", p.beforeCreate); err != nil {
-		return err
-	}
-	if err := db.Callback().
-		Create().
-		After("gorm:create").
-		Register("tracer:after_create", p.afterCreate); err != nil {
-		return err
+	p.sysAttr = attribute.String("db.system", dbSystem(db))
+	p.hasSysAttr = true
+
+	cb := db.Callback()
+	hooks := [6]struct {
+		meta   *opMeta
+		before func(string, func(*gorm.DB)) error
+		after  func(string, func(*gorm.DB)) error
+	}{
+		{
+			&opCreate,
+			cb.Create().Before("gorm:create").Register,
+			cb.Create().After("gorm:create").Register,
+		},
+		{
+			&opQuery,
+			cb.Query().Before("gorm:query").Register,
+			cb.Query().After("gorm:query").Register,
+		},
+		{
+			&opUpdate,
+			cb.Update().Before("gorm:update").Register,
+			cb.Update().After("gorm:update").Register,
+		},
+		{
+			&opDelete,
+			cb.Delete().Before("gorm:delete").Register,
+			cb.Delete().After("gorm:delete").Register,
+		},
+		{&opRaw, cb.Raw().Before("gorm:raw").Register, cb.Raw().After("gorm:raw").Register},
+		{&opRow, cb.Row().Before("gorm:row").Register, cb.Row().After("gorm:row").Register},
 	}
 
-	// Register query callbacks.
-	if err := db.Callback().
-		Query().
-		Before("gorm:query").
-		Register("tracer:before_query", p.beforeQuery); err != nil {
-		return err
-	}
-	if err := db.Callback().
-		Query().
-		After("gorm:query").
-		Register("tracer:after_query", p.afterQuery); err != nil {
-		return err
-	}
-
-	// Register update callbacks.
-	if err := db.Callback().
-		Update().
-		Before("gorm:update").
-		Register("tracer:before_update", p.beforeUpdate); err != nil {
-		return err
-	}
-	if err := db.Callback().
-		Update().
-		After("gorm:update").
-		Register("tracer:after_update", p.afterUpdate); err != nil {
-		return err
-	}
-
-	// Register delete callbacks.
-	if err := db.Callback().
-		Delete().
-		Before("gorm:delete").
-		Register("tracer:before_delete", p.beforeDelete); err != nil {
-		return err
-	}
-	if err := db.Callback().
-		Delete().
-		After("gorm:delete").
-		Register("tracer:after_delete", p.afterDelete); err != nil {
-		return err
-	}
-
-	// Register raw callbacks.
-	if err := db.Callback().
-		Raw().
-		Before("gorm:raw").
-		Register("tracer:before_raw", p.beforeRaw); err != nil {
-		return err
-	}
-	if err := db.Callback().
-		Raw().
-		After("gorm:raw").
-		Register("tracer:after_raw", p.afterRaw); err != nil {
-		return err
-	}
-
-	// Register row callbacks.
-	if err := db.Callback().
-		Row().
-		Before("gorm:row").
-		Register("tracer:before_row", p.beforeRow); err != nil {
-		return err
-	}
-	if err := db.Callback().
-		Row().
-		After("gorm:row").
-		Register("tracer:after_row", p.afterRow); err != nil {
-		return err
+	for i := range hooks {
+		meta := hooks[i].meta
+		if err := hooks[i].before(meta.beforeName, func(tx *gorm.DB) {
+			p.startSpan(tx, meta)
+		}); err != nil {
+			return err
+		}
+		if err := hooks[i].after(meta.afterName, func(tx *gorm.DB) {
+			p.endSpan(tx, meta)
+		}); err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
-// Callback functions
-
-func (p *Plugin) beforeCreate(db *gorm.DB) {
-	p.startSpan(db, "CREATE")
-}
-
-func (p *Plugin) afterCreate(db *gorm.DB) {
-	p.endSpan(db, "CREATE")
-}
-
-func (p *Plugin) beforeQuery(db *gorm.DB) {
-	p.startSpan(db, "QUERY")
-}
-
-func (p *Plugin) afterQuery(db *gorm.DB) {
-	p.endSpan(db, "QUERY")
-}
-
-func (p *Plugin) beforeUpdate(db *gorm.DB) {
-	p.startSpan(db, "UPDATE")
-}
-
-func (p *Plugin) afterUpdate(db *gorm.DB) {
-	p.endSpan(db, "UPDATE")
-}
-
-func (p *Plugin) beforeDelete(db *gorm.DB) {
-	p.startSpan(db, "DELETE")
-}
-
-func (p *Plugin) afterDelete(db *gorm.DB) {
-	p.endSpan(db, "DELETE")
-}
-
-func (p *Plugin) beforeRaw(db *gorm.DB) {
-	p.startSpan(db, "RAW")
-}
-
-func (p *Plugin) afterRaw(db *gorm.DB) {
-	p.endSpan(db, "RAW")
-}
-
-func (p *Plugin) beforeRow(db *gorm.DB) {
-	p.startSpan(db, "ROW")
-}
-
-func (p *Plugin) afterRow(db *gorm.DB) {
-	p.endSpan(db, "ROW")
-}
-
-// startSpan begins a new OpenTelemetry span for the database operation,
-// attaches common attributes, and stores the span context in db.Statement.
-func (p *Plugin) startSpan(db *gorm.DB, operation string) {
-	// Guard against nil DB or Statement.
+func (p *Plugin) startSpan(db *gorm.DB, meta *opMeta) {
 	if db == nil || db.Statement == nil {
 		return
 	}
 
-	// Use the statement context, falling back to Background.
-	ctx := db.Statement.Context
-	if ctx == nil {
-		ctx = context.Background()
+	origCtx := db.Statement.Context
+	if origCtx == nil {
+		origCtx = context.Background()
 	}
 
-	// Build a descriptive span name from operation and table.
-	spanName := buildSpanName(operation, db.Statement.Table)
+	table := db.Statement.Table
+	begin := time.Now()
+	ctx, span := p.tracer.Start(origCtx, meta.spanName(table), clientSpanStartOpts...)
+	if !span.IsRecording() && !span.SpanContext().IsValid() {
+		return
+	}
 
-	// Start the span with operation attributes.
-	attrs := p.buildAttributes(db, operation)
-	ctx, _ = p.tracer.Start(ctx, spanName, trace.WithAttributes(attrs...))
-
-	// Store the updated context so the after-callback can retrieve the span.
-	db.Statement.Context = ctx
+	db.Statement.Context = &spanContext{
+		Context:    ctx,
+		origCtx:    origCtx,
+		begin:      begin,
+		span:       span,
+		startTable: table,
+	}
 }
 
-// endSpan completes the OpenTelemetry span for the database operation.
-// It records any error from db.Error and sets the span status accordingly.
-func (p *Plugin) endSpan(db *gorm.DB, _ string) {
-	// Guard against nil DB or Statement.
-	if db == nil || db.Statement == nil {
+func (p *Plugin) endSpan(db *gorm.DB, meta *opMeta) {
+	if db == nil || db.Statement == nil || db.Statement.Context == nil {
 		return
 	}
 
-	// Retrieve the span that was started in the before-callback.
-	span := trace.SpanFromContext(db.Statement.Context)
-	if !span.SpanContext().IsValid() {
+	state, ok := db.Statement.Context.Value(spanStateKey{}).(*spanContext)
+	if !ok || state == nil {
 		return
 	}
 
-	// Record error status if the operation failed.
-	if db.Error != nil {
-		span.SetStatus(codes.Error, db.Error.Error())
-		span.SetAttributes(attribute.String("db.error", db.Error.Error()))
-	} else {
-		span.SetStatus(codes.Ok, "")
+	// Restore the caller's pre-operation context immediately so ended spans do not
+	// leak into downstream GORM callbacks (Preload, AfterQuery) or reused statements.
+	db.Statement.Context = state.origCtx
+
+	span := state.span
+	if span.IsRecording() {
+		if db.Statement.Table != "" && db.Statement.Table != state.startTable {
+			span.SetName(meta.spanName(db.Statement.Table))
+		}
+		p.recordSpanOutcome(db, meta, state, span)
 	}
 
 	span.End()
 }
 
-// buildAttributes creates OpenTelemetry span attributes from the GORM statement,
-// including operation type, database system, table, SQL, and affected rows.
-func (p *Plugin) buildAttributes(db *gorm.DB, operation string) []attribute.KeyValue {
-	// Start with the required operation and system attributes.
-	attrs := []attribute.KeyValue{
-		attribute.String("db.operation", operation),
-		attribute.String("db.system", dbSystem(db)),
+func (p *Plugin) recordSpanOutcome(
+	db *gorm.DB,
+	meta *opMeta,
+	state *spanContext,
+	span trace.Span,
+) {
+	var attrs [8]attribute.KeyValue
+	n := p.fillAttributes(&attrs, db, meta)
+
+	err := db.Error
+	if err != nil && (p.recordNotFoundError || !errors.Is(err, gorm.ErrRecordNotFound)) {
+		errMsg := err.Error()
+		span.SetStatus(codes.Error, errMsg)
+		attrs[n] = attribute.String("db.error", errMsg)
+		n++
+		source, budgetMs, hasBudget := classifyTimeout(state.origCtx, state.begin, err)
+		if source != "" {
+			attrs[n] = attribute.String("db.timeout.source", source)
+			n++
+			if hasBudget {
+				attrs[n] = attribute.Int64("db.context.budget_ms", budgetMs)
+				n++
+			}
+		}
+	} else {
+		span.SetStatus(codes.Ok, "")
 	}
 
-	// Add table name when available.
+	span.SetAttributes(attrs[:n]...)
+}
+
+func (p *Plugin) fillAttributes(
+	dst *[8]attribute.KeyValue,
+	db *gorm.DB,
+	meta *opMeta,
+) int {
+	n := 0
+	dst[n] = meta.opAttr
+	n++
+	if p.hasSysAttr {
+		dst[n] = p.sysAttr
+	} else {
+		dst[n] = attribute.String("db.system", dbSystem(db))
+	}
+	n++
+
 	if db.Statement.Table != "" {
-		attrs = append(attrs, attribute.String("db.sql.table", db.Statement.Table))
+		dst[n] = attribute.String("db.sql.table", db.Statement.Table)
+		n++
 	}
-
-	// Add the SQL statement when available.
 	if sql := db.Statement.SQL.String(); sql != "" {
-		attrs = append(attrs, attribute.String("db.statement", sql))
+		dst[n] = attribute.String("db.statement", sql)
+		n++
 	}
-
-	// Add the number of affected rows.
 	if db.RowsAffected >= 0 {
-		attrs = append(attrs, attribute.Int64("db.rows_affected", db.RowsAffected))
+		dst[n] = attribute.Int64("db.rows_affected", db.RowsAffected)
+		n++
+	}
+	return n
+}
+
+func classifyTimeout(
+	upstreamCtx context.Context,
+	begin time.Time,
+	err error,
+) (source string, budgetMs int64, hasBudget bool) {
+	isDeadline := errors.Is(err, context.DeadlineExceeded)
+	isCanceled := errors.Is(err, context.Canceled)
+	if !isDeadline && !isCanceled {
+		return "", 0, false
 	}
 
-	return attrs
+	var upstreamErr error
+	if upstreamCtx != nil {
+		upstreamErr = upstreamCtx.Err()
+		if deadline, ok := upstreamCtx.Deadline(); ok {
+			hasBudget = true
+			if !begin.IsZero() {
+				budgetMs = max(deadline.Sub(begin), 0).Milliseconds()
+			}
+		}
+	}
+
+	switch {
+	case errors.Is(upstreamErr, context.Canceled):
+		return TimeoutSourceUpstreamCanceled, budgetMs, hasBudget
+	case errors.Is(upstreamErr, context.DeadlineExceeded):
+		return TimeoutSourceUpstreamDeadline, budgetMs, hasBudget
+	case isDeadline:
+		return TimeoutSourceLocalQueryTimeout, budgetMs, hasBudget
+	case isCanceled:
+		return TimeoutSourceUpstreamCanceled, budgetMs, hasBudget
+	default:
+		return "", 0, false
+	}
 }
 
 // dbSystem maps the GORM dialector name to an OpenTelemetry database system identifier.
@@ -286,9 +350,11 @@ func dbSystem(db *gorm.DB) string {
 	if db == nil || db.Config == nil || db.Dialector == nil {
 		return "unknown_sql"
 	}
-	dialectorName := db.Name()
+	dialectorName := strings.TrimSpace(db.Name())
+	if dialectorName == "" {
+		return "unknown_sql"
+	}
 
-	// Normalize common dialector names to OTel semantic conventions.
 	switch strings.ToLower(dialectorName) {
 	case "sqlite", "sqlite3":
 		return "sqlite"
@@ -299,15 +365,10 @@ func dbSystem(db *gorm.DB) string {
 	case "sqlserver", "mssql":
 		return "mssql"
 	default:
-		name := strings.TrimSpace(dialectorName)
-		if name == "" {
-			return "unknown_sql"
-		}
-		return strings.ToLower(name)
+		return strings.ToLower(dialectorName)
 	}
 }
 
-// buildSpanName creates a descriptive name for the span.
 func buildSpanName(operation, table string) string {
 	if table != "" {
 		return "gorm " + operation + " " + table

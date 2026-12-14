@@ -46,19 +46,22 @@ type dbResolverConnPoolConfig struct {
 // Config holds configuration for creating a new GORM instance.
 type Config struct {
 	// Logger is the GORM logger implementing gorm/logger.Interface.
-	// When set, it will be used directly in gorm.Config (not as a plugin).
 	Logger *Logger
 
 	// Tracer is the OpenTelemetry tracer for distributed tracing.
 	Tracer trace.Tracer
 	// EnableTracer enables the tracer plugin.
-	EnableTracer bool
+	EnableTracer  bool
+	tracerOptions []tracerplugin.Option
 
 	// Meter is the OpenTelemetry meter for metrics collection.
-	// When set, connection pool metrics will be registered.
 	Meter metric.Meter
 	// EnableMetrics enables connection pool metrics.
 	EnableMetrics bool
+
+	// QueryTimeout caps each individual SQL execution via min(upstream_deadline, now + QueryTimeout).
+	// 0 disables local per-query shrinking and relies solely on the caller's context deadline.
+	QueryTimeout time.Duration
 
 	// DryRun enables SQL dry run mode (no execution).
 	DryRun bool
@@ -71,7 +74,6 @@ type Config struct {
 	ConnMaxLifetime int // Maximum connection lifetime in seconds.
 
 	// ShardingConfig is the table sharding rule.
-	// When set, sharding plugin will be registered for ShardingTables.
 	ShardingConfig *sharding.Config
 	// ShardingTables are tables/models that use ShardingConfig.
 	ShardingTables []any
@@ -89,58 +91,52 @@ type Config struct {
 // silent logging, connection pool of [10 idle, 100 open, 1h lifetime], and all extras disabled.
 func DefaultConfig() *Config {
 	return &Config{
-		Logger:                 NewLogger(nil, gormlogger.Silent, 200*time.Millisecond, false),
-		EnableTracer:           false,
-		EnableMetrics:          false,
-		DryRun:                 false,
-		SkipDefaultTransaction: false,
-		MaxIdleConns:           10,
-		MaxOpenConns:           100,
-		ConnMaxLifetime:        3600, // 1 hour
-		dbResolverRules:        make([]dbResolverRule, 0),
-		gormConfigMutators:     make([]func(*gorm.Config), 0),
+		Logger:          NewLogger(nil, gormlogger.Silent, 200*time.Millisecond, false),
+		MaxIdleConns:    10,
+		MaxOpenConns:    100,
+		ConnMaxLifetime: 3600, // 1 hour
 	}
 }
 
 // New creates a new GORM instance with the given dialector and options.
-// It applies configuration options and registers optional plugins.
-//
-// The logger is set directly in gorm.Config (not as a plugin) for better integration.
-// Metrics are registered as OpenTelemetry callbacks (not as a plugin).
-// Sharding/dbresolver are registered as GORM plugins when configured.
-//
-// Example usage:
-//
-//	db, err := xgorm.New(
-//	    sqlite.Open("test.db"),
-//	    xgorm.WithLoggerConfig(gormlogger.Info, 200*time.Millisecond, false),
-//	    xgorm.WithMeter(meter),
-//	    xgorm.WithTracer(tracer),
-//	)
-//	defer xgorm.CloseMetrics(db)
 func New(dialector gorm.Dialector, opts ...Option) (*gorm.DB, error) {
-	// Build configuration from defaults and functional options.
 	cfg := DefaultConfig()
-	applyOptions(cfg, opts)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cfg)
+		}
+	}
 
-	// Construct the GORM config and validate incompatible feature combinations.
 	gormConfig := buildGORMConfig(cfg)
 	if err := validateConfigCompatibility(cfg, gormConfig); err != nil {
 		return nil, err
 	}
 
-	// Open the database and configure the connection pool.
 	db, cleanup, err := openConfiguredDB(dialector, gormConfig, cfg)
 	if err != nil {
 		return nil, err
 	}
-	// Register plugins (sharding, dbresolver) before instrumentation.
-	if err := registerConfiguredPlugins(db, cfg); err != nil {
+
+	// Register routing plugins (sharding before dbresolver) prior to instrumentation.
+	if err := registerSharding(db, cfg); err != nil {
 		cleanup()
 		return nil, err
 	}
-	// Register instrumentation (metrics, tracing) after plugins.
-	if err := registerConfiguredInstrumentation(db, cfg); err != nil {
+	if err := registerDBResolver(db, cfg); err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	// Register metrics, tracing, and LIFO inner per-query timeout protection.
+	if err := registerMetrics(db, cfg); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := registerTracer(db, cfg); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := registerQueryTimeout(db, cfg); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -149,7 +145,6 @@ func New(dialector gorm.Dialector, opts ...Option) (*gorm.DB, error) {
 }
 
 // MustNew is like New but panics on error.
-// Useful for initialization in main/func main.
 func MustNew(dialector gorm.Dialector, opts ...Option) *gorm.DB {
 	db, err := New(dialector, opts...)
 	if err != nil {
@@ -160,11 +155,6 @@ func MustNew(dialector gorm.Dialector, opts ...Option) *gorm.DB {
 
 // CloseMetrics unregisters the OpenTelemetry metrics callback.
 // Should be called when closing the database to clean up resources.
-//
-// Example:
-//
-//	db, err := xgorm.New(...)
-//	defer xgorm.CloseMetrics(db)
 func CloseMetrics(db *gorm.DB) error {
 	if db == nil {
 		return nil
@@ -177,35 +167,22 @@ func CloseMetrics(db *gorm.DB) error {
 	return nil
 }
 
-// applyOptions applies each functional Option to the Config.
-func applyOptions(cfg *Config, opts []Option) {
-	for _, opt := range opts {
-		opt(cfg)
-	}
-}
-
-// openConfiguredDB opens a GORM database with the given dialector and config,
-// then configures the underlying connection pool. It returns a cleanup function
-// that closes metrics and the database.
 func openConfiguredDB(
 	dialector gorm.Dialector,
 	gormConfig *gorm.Config,
 	cfg *Config,
 ) (*gorm.DB, func(), error) {
-	// Open the database connection via GORM.
 	db, err := gorm.Open(dialector, gormConfig)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Access the underlying *sql.DB for pool configuration.
 	sqlDB, err := db.DB()
 	if err != nil {
 		return nil, nil, err
 	}
 	configureConnectionPool(sqlDB, cfg)
 
-	// Return a cleanup function for resource teardown on error paths.
 	cleanup := func() {
 		_ = CloseMetrics(db)
 		_ = sqlDB.Close()
@@ -213,31 +190,22 @@ func openConfiguredDB(
 	return db, cleanup, nil
 }
 
-// buildGORMConfig constructs a gorm.Config from the xgorm Config,
-// then applies any user-supplied mutators.
 func buildGORMConfig(cfg *Config) *gorm.Config {
 	gormConfig := &gorm.Config{
 		DryRun:                 cfg.DryRun,
 		SkipDefaultTransaction: cfg.SkipDefaultTransaction,
 		Logger:                 cfg.Logger,
 	}
-	applyGORMConfigMutators(gormConfig, cfg.gormConfigMutators)
+	for _, mutate := range cfg.gormConfigMutators {
+		mutate(gormConfig)
+	}
 	return gormConfig
 }
 
-// applyGORMConfigMutators applies user-supplied mutator functions to the gorm.Config.
-func applyGORMConfigMutators(
-	gormConfig *gorm.Config,
-	mutators []func(*gorm.Config),
-) {
-	for _, mutate := range mutators {
-		mutate(gormConfig)
-	}
-}
-
-// validateConfigCompatibility checks for invalid feature combinations,
-// such as enabling sharding without tables or with prepared statements.
 func validateConfigCompatibility(cfg *Config, gormConfig *gorm.Config) error {
+	if cfg.QueryTimeout < 0 {
+		return ErrInvalidQueryTimeout
+	}
 	if cfg.ShardingConfig != nil {
 		if len(cfg.ShardingTables) == 0 {
 			return ErrShardingTablesRequired
@@ -252,7 +220,6 @@ func validateConfigCompatibility(cfg *Config, gormConfig *gorm.Config) error {
 	return nil
 }
 
-// configureConnectionPool applies connection pool settings to the underlying *sql.DB.
 func configureConnectionPool(sqlDB *sql.DB, cfg *Config) {
 	sqlDB.SetMaxIdleConns(cfg.MaxIdleConns)
 	sqlDB.SetMaxOpenConns(cfg.MaxOpenConns)
@@ -261,44 +228,20 @@ func configureConnectionPool(sqlDB *sql.DB, cfg *Config) {
 	}
 }
 
-// registerConfiguredPlugins registers optional GORM plugins (sharding, dbresolver).
-func registerConfiguredPlugins(db *gorm.DB, cfg *Config) error {
-	if err := registerSharding(db, cfg); err != nil {
-		return err
-	}
-	return registerDBResolver(db, cfg)
-}
-
-// registerConfiguredInstrumentation registers metrics and tracing plugins.
-func registerConfiguredInstrumentation(db *gorm.DB, cfg *Config) error {
-	if err := registerMetrics(db, cfg); err != nil {
-		return err
-	}
-	return registerTracer(db, cfg)
-}
-
-// registerSharding registers the sharding plugin when ShardingConfig is set.
-// It is registered before dbresolver so read/write routing is applied after table routing.
 func registerSharding(db *gorm.DB, cfg *Config) error {
 	if cfg.ShardingConfig == nil {
 		return nil
 	}
-	// Register sharding before dbresolver so read/write routing can be applied
-	// after table routing in current callback order.
 	plugin := sharding.Register(*cfg.ShardingConfig, cfg.ShardingTables...)
 	return db.Use(plugin)
 }
 
-// registerDBResolver registers the dbresolver plugin when resolver rules are configured.
-// It also applies connection pool settings to the resolver if provided.
 func registerDBResolver(db *gorm.DB, cfg *Config) error {
 	if len(cfg.dbResolverRules) == 0 {
 		return nil
 	}
 
-	// Build the resolver from configured rules.
 	resolver := buildDBResolver(cfg.dbResolverRules)
-	// Apply optional connection pool settings for resolver-managed connections.
 	if cfg.dbResolverConnPool != nil {
 		resolver = resolver.
 			SetMaxIdleConns(cfg.dbResolverConnPool.MaxIdleConns).
@@ -309,8 +252,6 @@ func registerDBResolver(db *gorm.DB, cfg *Config) error {
 	return db.Use(resolver)
 }
 
-// buildDBResolver constructs a dbresolver.DBResolver from the given rules.
-// The first rule initializes the resolver; subsequent rules are chained via Register.
 func buildDBResolver(rules []dbResolverRule) *dbresolver.DBResolver {
 	first := rules[0]
 	resolver := dbresolver.Register(first.Config, first.Datas...)
@@ -320,8 +261,6 @@ func buildDBResolver(rules []dbResolverRule) *dbresolver.DBResolver {
 	return resolver
 }
 
-// registerMetrics registers OpenTelemetry connection pool metrics when enabled.
-// The reporter is stored on the DB instance for later cleanup via CloseMetrics.
 func registerMetrics(db *gorm.DB, cfg *Config) error {
 	if !cfg.EnableMetrics {
 		return nil
@@ -334,15 +273,20 @@ func registerMetrics(db *gorm.DB, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	// Store the reporter in the DB instance for later cleanup.
 	db.InstanceSet("otel_metrics_reporter", reporter)
 	return nil
 }
 
-// registerTracer registers the OpenTelemetry tracer plugin when enabled.
 func registerTracer(db *gorm.DB, cfg *Config) error {
 	if !cfg.EnableTracer || cfg.Tracer == nil {
 		return nil
 	}
-	return db.Use(tracerplugin.New(cfg.Tracer))
+	return db.Use(tracerplugin.New(cfg.Tracer, cfg.tracerOptions...))
+}
+
+func registerQueryTimeout(db *gorm.DB, cfg *Config) error {
+	if cfg.QueryTimeout <= 0 {
+		return nil
+	}
+	return db.Use(newQueryTimeoutPlugin(cfg.QueryTimeout))
 }

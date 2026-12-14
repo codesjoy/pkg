@@ -15,13 +15,16 @@
 package xgorm
 
 import (
+	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/sharding"
 )
 
 // Test model
@@ -360,6 +363,180 @@ func TestWrapPageQuery_ErrorHandling(t *testing.T) {
 	var pgErr *PaginationError
 	require.True(t, errors.As(err, &pgErr))
 	assert.Equal(t, "count", pgErr.Operation)
+}
+
+func TestResolveCountModel(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   any
+		wantErr bool
+	}{
+		{name: "pointer to slice of structs", input: &[]User{}, wantErr: false},
+		{name: "pointer to slice of struct pointers", input: &[]*User{}, wantErr: false},
+		{name: "pointer to map of structs", input: &map[string]User{}, wantErr: false},
+		{name: "pointer to map of struct pointers", input: &map[int]*User{}, wantErr: false},
+		{name: "pointer to slice of maps", input: &[]map[string]any{}, wantErr: false},
+		{name: "nil interface", input: nil, wantErr: true},
+		{name: "typed nil slice pointer", input: (*[]User)(nil), wantErr: true},
+		{name: "non-pointer slice", input: []User{}, wantErr: true},
+		{name: "pointer to struct", input: &User{}, wantErr: true},
+		{name: "pointer to int", input: new(int), wantErr: true},
+		{name: "plain string", input: "invalid", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveCountModel(tt.input)
+			if tt.wantErr {
+				assert.ErrorIs(t, err, ErrInvalidSliceType)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, got)
+		})
+	}
+}
+
+func TestWrapPageQuery_ReusableQuerySessionIsolation(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&User{}))
+
+	for i := 1; i <= 15; i++ {
+		require.NoError(t, db.Create(&User{Name: "User", Age: i}).Error)
+	}
+
+	baseQuery := db.Where("age >= ?", 6).Order("age ASC")
+
+	var page2 []User
+	res2, err := WrapPageQuery(baseQuery, PaginationParam{
+		Pagination: true,
+		Current:    2,
+		PageSize:   4,
+	}, &page2)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(10), res2.Total)
+	require.Len(t, page2, 4)
+	assert.Equal(t, 10, page2[0].Age)
+
+	// Reusing the exact same baseQuery without pagination must NOT inherit LIMIT/OFFSET from page2.
+	var allMatching []User
+	resAll, err := WrapPageQuery(baseQuery, PaginationParam{Pagination: false}, &allMatching)
+	require.NoError(t, err)
+	assert.Nil(t, resAll)
+	assert.Len(t, allMatching, 10)
+}
+
+func TestWrapPageQuery_DTOProjectionAndCustomTableMap(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&User{}))
+
+	for i := 1; i <= 6; i++ {
+		require.NoError(t, db.Create(&User{Name: "U", Age: i * 10}).Error)
+	}
+
+	type UserSummaryDTO struct {
+		ID   uint
+		Name string
+	}
+
+	var dtos []UserSummaryDTO
+	res, err := WrapPageQuery(
+		db.Model(&User{}).Select("id, name").Where("age >= ?", 30).Order("id ASC"),
+		PaginationParam{Pagination: true, Current: 1, PageSize: 2},
+		&dtos,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(4), res.Total)
+	assert.Len(t, dtos, 2)
+
+	var mapRows []map[string]any
+	resMap, err := WrapPageQuery(
+		db.Table("users").Where("age >= ?", 50),
+		PaginationParam{Pagination: true, Current: 1, PageSize: 5},
+		&mapRows,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(2), resMap.Total)
+	assert.Len(t, mapRows, 2)
+}
+
+func TestWrapPageQuery_WithSharding(t *testing.T) {
+	db, err := New(
+		sqlite.Open(":memory:"),
+		WithSharding(sharding.Config{
+			ShardingKey:         "user_id",
+			NumberOfShards:      4,
+			PrimaryKeyGenerator: sharding.PKSnowflake,
+		}, &ShardingOrder{}),
+	)
+	require.NoError(t, err)
+	createShardingTables(t, db, "orders", 4)
+
+	for i := 0; i < 5; i++ {
+		require.NoError(t, db.Create(&ShardingOrder{UserID: 9, Product: "item"}).Error)
+	}
+
+	var page []ShardingOrder
+	res, err := WrapPageQuery(
+		db.Where("user_id = ?", int64(9)),
+		PaginationParam{Pagination: true, Current: 1, PageSize: 2},
+		&page,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(5), res.Total)
+	assert.Len(t, page, 2)
+}
+
+func TestCRUD_ExpiredContextFastFail(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&User{}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var list []User
+	_, err = WrapPageQuery(db.WithContext(ctx), PaginationParam{
+		Pagination: true,
+		Current:    1,
+		PageSize:   10,
+	}, &list)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, IsPaginationError(err))
+
+	_, err = WrapPageQuery(db.WithContext(ctx), PaginationParam{Pagination: false}, &list)
+	require.ErrorIs(t, err, context.Canceled)
+
+	var one User
+	found, err := FindOne(db.WithContext(ctx), &one)
+	assert.False(t, found)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPaginationBoundsHelpers(t *testing.T) {
+	assert.Equal(t, uint32(0), saturateUint32(-5))
+	assert.Equal(t, uint32(42), saturateUint32(42))
+	assert.Equal(t, uint32(math.MaxUint32), saturateUint32(int64(math.MaxUint32)+100))
+
+	assert.Equal(t, 0, pageOffset(0, 20))
+	assert.Equal(t, 0, pageOffset(1, 20))
+	assert.Equal(t, 0, pageOffset(3, 0))
+	assert.Equal(t, 40, pageOffset(3, 20))
+}
+
+func BenchmarkResolveCountModel_Cached(b *testing.B) {
+	input := &[]User{}
+	_, err := resolveCountModel(input)
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = resolveCountModel(input)
+	}
 }
 
 // Benchmark tests
