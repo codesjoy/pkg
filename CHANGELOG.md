@@ -1,5 +1,45 @@
 <a name="unreleased"></a>
-## [unreleased](https://github.com/codesjoy/pkg/compare/2e62ff5ff7453e6958e290d1331d7903e519f238...unreleased) (2026-04-11)
+## [unreleased](https://github.com/codesjoy/pkg/compare/bf90a7e11916c68087c21f2808e8f5c3441c19aa...unreleased) (2026-12-14)
+### Performance Improvements
+- **transaction:** optimize hot paths, complexity, and hook semantics
+- **utils:** optimize hot paths and allocations
+- **xerror:** optimize error and reason generation
+- **xevent:** simplify outbox sql and optimize hot paths
+- **xgorm:** optimize hot paths, complexity, and query timeout
+- **xkafka:** optimize hot paths, concurrency, and runtime complexity
+- **xredis:** optimize logger, lock, and streams mq hot paths
+### BREAKING CHANGE
+remove unused ErrInvalidModel, ErrInvalidQuery, SliceElementError, and
+IsInvalidModel symbols; tracer ignores gorm.ErrRecordNotFound as span error by default.
+
+<a name="2026-09"></a>
+## [2026-09](https://github.com/codesjoy/pkg/compare/d0ebbbd25e39584cf51f402a1fc527b62784254f...bf90a7e11916c68087c21f2808e8f5c3441c19aa) (2026-09-05)
+### Bug Fixes
+- **xevent:** simplify discard filtering and event binding
+### Features
+- **xevent:** add protovalidate middleware
+- **xevent:** add dispatcher middleware
+### BREAKING CHANGE
+each event type accepts one typed handler; generated
+On<Message> helpers now accept a single handler.
+
+<a name="2026-08"></a>
+## [2026-08](https://github.com/codesjoy/pkg/compare/0f76567fb6517f7449e2eb0ce0dcb652e92bb8f4...d0ebbbd25e39584cf51f402a1fc527b62784254f) (2026-08-24)
+### Bug Fixes
+- include module name in coverage output
+- **xevent:** allow kafka publisher without default topic
+### Features
+- **xerror:** support generic error carriers
+- **xerror:** add canonical code helpers
+### Refactors
+- remove aipsql and codesjoy-modelgen modules
+- **xevent:** require explicit outbox migrations
+### BREAKING CHANGE
+remove the basic/aipsql and tools/codesjoy-modelgen modules
+outbox gorm adapters no longer expose AutoMigrate.
+
+<a name="2026-04"></a>
+## [2026-04](https://github.com/codesjoy/pkg/compare/2e62ff5ff7453e6958e290d1331d7903e519f238...0f76567fb6517f7449e2eb0ce0dcb652e92bb8f4) (2026-04-11)
 ### Bug Fixes
 - return per-item results for xevent batch sends
 - remove local replace from published modules
