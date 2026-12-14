@@ -17,6 +17,7 @@ package scope
 import (
 	"context"
 	"errors"
+	"sync"
 )
 
 // ErrClosed indicates the transaction scope has already completed.
@@ -24,10 +25,19 @@ var ErrClosed = errors.New("transaction scope has already completed")
 
 type stateKey struct{}
 
+// Carrier can be implemented by adapter transaction contexts to provide O(1)
+// direct access to the attached State without walking the context chain.
+type Carrier interface {
+	TransactionScope() *State
+}
+
 // State stores after-commit hooks for one transaction scope.
+// The zero value of State is ready for use.
 type State struct {
-	closed bool
 	hooks  []func(context.Context) error
+	inline [2]func(context.Context) error
+	mu     sync.Mutex
+	closed bool
 }
 
 // New allocates a fresh transaction scope state.
@@ -48,11 +58,25 @@ func FromContext(ctx context.Context) (*State, bool) {
 	if ctx == nil {
 		return nil, false
 	}
+	if carrier, ok := ctx.(Carrier); ok {
+		state := carrier.TransactionScope()
+		return state, state != nil
+	}
 	state, ok := ctx.Value(stateKey{}).(*State)
 	if !ok || state == nil {
 		return nil, false
 	}
 	return state, true
+}
+
+// Run executes the transaction scope attached to txCtx with hookCtx as the hook
+// execution context.
+func Run(txCtx context.Context, hookCtx context.Context) error {
+	state, ok := FromContext(txCtx)
+	if !ok {
+		return nil
+	}
+	return state.Run(hookCtx)
 }
 
 // Add appends hook to the transaction scope.
@@ -63,24 +87,50 @@ func (s *State) Add(hook func(context.Context) error) error {
 	if s == nil {
 		return ErrClosed
 	}
+
+	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
 		return ErrClosed
 	}
+	if s.hooks == nil {
+		s.hooks = s.inline[:0]
+	}
+	overflowingInline := len(s.hooks) == len(s.inline) && &s.hooks[0] == &s.inline[0]
 	s.hooks = append(s.hooks, hook)
+	if overflowingInline {
+		s.inline = [2]func(context.Context) error{}
+	}
+	s.mu.Unlock()
 	return nil
 }
 
-// Run executes hooks once in registration order and joins returned errors.
+// Run closes the scope, executes hooks once in registration order, releases
+// hook references for GC, and joins returned errors.
 func (s *State) Run(ctx context.Context) error {
-	if s == nil || s.closed {
+	if s == nil {
 		return nil
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.closed = true
+	hooks := s.hooks
+	s.hooks = nil
+	s.mu.Unlock()
+
+	if len(hooks) == 0 {
+		return nil
+	}
 
 	var errs []error
-	for _, hook := range s.hooks {
-		if err := hook(ctx); err != nil {
+	for i, hook := range hooks {
+		err := hook(ctx)
+		hooks[i] = nil
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}

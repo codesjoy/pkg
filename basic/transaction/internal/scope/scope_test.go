@@ -17,18 +17,30 @@ package scope
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
 type wrongStateKey struct{}
+
+type testCarrierContext struct {
+	context.Context
+	state *State
+}
+
+func (c *testCarrierContext) TransactionScope() *State {
+	return c.state
+}
 
 func testNilContext() context.Context {
 	return nil
 }
 
 func TestIntoContextUsesBackgroundWhenContextIsNil(t *testing.T) {
-	state := New()
+	t.Parallel()
 
+	state := New()
 	ctx := IntoContext(testNilContext(), state)
 	got, ok := FromContext(ctx)
 	if !ok {
@@ -39,7 +51,9 @@ func TestIntoContextUsesBackgroundWhenContextIsNil(t *testing.T) {
 	}
 }
 
-func TestFromContextHandlesMissingAndWrongValues(t *testing.T) {
+func TestFromContextHandlesMissingWrongAndCarrierContexts(t *testing.T) {
+	t.Parallel()
+
 	if got, ok := FromContext(testNilContext()); ok || got != nil {
 		t.Fatalf("FromContext(nil) = (%v, %v), want (nil, false)", got, ok)
 	}
@@ -58,16 +72,47 @@ func TestFromContextHandlesMissingAndWrongValues(t *testing.T) {
 	if got, ok := FromContext(ctx); ok || got != nil {
 		t.Fatalf("FromContext(wrong type) = (%v, %v), want (nil, false)", got, ok)
 	}
+
+	nilCarrier := &testCarrierContext{Context: context.Background(), state: nil}
+	if got, ok := FromContext(nilCarrier); ok || got != nil {
+		t.Fatalf("FromContext(nil carrier) = (%v, %v), want (nil, false)", got, ok)
+	}
+
+	var state State
+	carrier := &testCarrierContext{
+		Context: IntoContext(context.Background(), &state),
+		state:   &state,
+	}
+	got, ok := FromContext(carrier)
+	if !ok || got != &state {
+		t.Fatalf("FromContext(carrier) = (%v, %v), want (&state, true)", got, ok)
+	}
+
+	wrappedCarrier := context.WithValue(carrier, wrongStateKey{}, "child")
+	got, ok = FromContext(wrappedCarrier)
+	if !ok || got != &state {
+		t.Fatalf("FromContext(wrapped carrier) = (%v, %v), want (&state, true)", got, ok)
+	}
 }
 
-func TestStateAddHandlesNilHooksAndClosedStates(t *testing.T) {
-	state := New()
+func TestStateAddHandlesNilHooksInlineAndOverflowCleanup(t *testing.T) {
+	t.Parallel()
 
-	if err := state.Add(nil); err != nil {
+	var inlineState State
+	if err := inlineState.Add(nil); err != nil {
 		t.Fatalf("Add(nil) error = %v", err)
 	}
-	if len(state.hooks) != 0 {
-		t.Fatalf("hooks len = %d, want 0", len(state.hooks))
+	if len(inlineState.hooks) != 0 {
+		t.Fatalf("hooks len = %d, want 0", len(inlineState.hooks))
+	}
+	if err := inlineState.Add(func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if err := inlineState.Run(context.Background()); err != nil {
+		t.Fatalf("inlineState.Run() error = %v", err)
+	}
+	if inlineState.inline[0] != nil || inlineState.inline[1] != nil {
+		t.Fatal("inline hook slots were not cleared after inline Run()")
 	}
 
 	var nilState *State
@@ -75,15 +120,37 @@ func TestStateAddHandlesNilHooksAndClosedStates(t *testing.T) {
 		t.Fatalf("nilState.Add() error = %v, want ErrClosed", err)
 	}
 
-	if err := state.Run(context.Background()); err != nil {
+	var overflowState State
+	var ran int
+	for range 5 {
+		if err := overflowState.Add(func(context.Context) error {
+			ran++
+			return nil
+		}); err != nil {
+			t.Fatalf("Add() error = %v", err)
+		}
+	}
+
+	if err := overflowState.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	if err := state.Add(func(context.Context) error { return nil }); !errors.Is(err, ErrClosed) {
+	if ran != 5 {
+		t.Fatalf("hooks executed = %d, want 5", ran)
+	}
+	if overflowState.inline[0] != nil || overflowState.inline[1] != nil {
+		t.Fatal("inline hook slots were not cleared after overflow Run()")
+	}
+	if err := overflowState.Add(func(context.Context) error { return nil }); !errors.Is(
+		err,
+		ErrClosed,
+	) {
 		t.Fatalf("Add() after Run error = %v, want ErrClosed", err)
 	}
 }
 
 func TestStateRunIsIdempotentAndAggregatesErrors(t *testing.T) {
+	t.Parallel()
+
 	state := New()
 	order := make([]string, 0, 2)
 	firstErr := errors.New("first")
@@ -121,10 +188,17 @@ func TestStateRunIsIdempotentAndAggregatesErrors(t *testing.T) {
 	}
 }
 
-func TestStateRunAllowsNilAndClosedState(t *testing.T) {
+func TestStateRunAllowsNilEmptyAndClosedState(t *testing.T) {
+	t.Parallel()
+
 	var nilState *State
 	if err := nilState.Run(context.Background()); err != nil {
 		t.Fatalf("nilState.Run() error = %v", err)
+	}
+
+	empty := New()
+	if err := empty.Run(context.Background()); err != nil {
+		t.Fatalf("empty.Run() error = %v", err)
 	}
 
 	state := New()
@@ -135,6 +209,8 @@ func TestStateRunAllowsNilAndClosedState(t *testing.T) {
 }
 
 func TestRunHandlesMissingScopeAndExecutesAttachedScope(t *testing.T) {
+	t.Parallel()
+
 	if err := Run(context.Background(), context.Background()); err != nil {
 		t.Fatalf("Run() without scope error = %v", err)
 	}
@@ -154,5 +230,39 @@ func TestRunHandlesMissingScopeAndExecutesAttachedScope(t *testing.T) {
 
 	if err := Run(txCtx, hookCtx); err != nil {
 		t.Fatalf("Run() with scope error = %v", err)
+	}
+}
+
+func TestStateConcurrentAddAndRun(t *testing.T) {
+	t.Parallel()
+
+	var state State
+	var accepted atomic.Int64
+	var executed atomic.Int64
+
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			err := state.Add(func(context.Context) error {
+				executed.Add(1)
+				return nil
+			})
+			if err == nil {
+				accepted.Add(1)
+			} else if !errors.Is(err, ErrClosed) {
+				t.Errorf("unexpected Add() error = %v", err)
+			}
+		}()
+	}
+
+	wg.Wait()
+	if err := state.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if executed.Load() != accepted.Load() {
+		t.Fatalf("executed = %d, accepted = %d", executed.Load(), accepted.Load())
 	}
 }

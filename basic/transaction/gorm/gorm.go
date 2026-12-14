@@ -27,6 +27,24 @@ type slotKey struct {
 	_ *gorm.DB
 }
 
+type txContext struct {
+	context.Context
+	slotKey *slotKey
+	tx      *gorm.DB
+	state   scope.State
+}
+
+func (c *txContext) TransactionScope() *scope.State {
+	return &c.state
+}
+
+func (c *txContext) Value(key any) any {
+	if key == c.slotKey {
+		return c.tx
+	}
+	return c.Context.Value(key)
+}
+
 // ContextSlot stores and retrieves *gorm.DB values from context without collisions.
 type ContextSlot struct {
 	key *slotKey
@@ -43,9 +61,12 @@ func NewContextSlot() ContextSlot {
 }
 
 // WithContextSlot overrides the context slot used to propagate *gorm.DB.
+// A zero-value ContextSlot is ignored so the default slot remains active.
 func WithContextSlot(slot ContextSlot) Option {
 	return func(r *Runner) {
-		r.slot = slot
+		if slot.key != nil {
+			r.slot = slot
+		}
 	}
 }
 
@@ -74,13 +95,19 @@ func (s ContextSlot) IntoContext(ctx context.Context, db *gorm.DB) context.Conte
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if s.key == nil {
+		return ctx
+	}
 	return context.WithValue(ctx, s.key, db)
 }
 
 // FromContext retrieves a *gorm.DB from ctx.
 func (s ContextSlot) FromContext(ctx context.Context) *gorm.DB {
-	if ctx == nil {
+	if ctx == nil || s.key == nil {
 		return nil
+	}
+	if tc, ok := ctx.(*txContext); ok && tc.slotKey == s.key {
+		return tc.tx
 	}
 	db, _ := ctx.Value(s.key).(*gorm.DB)
 	return db
@@ -98,6 +125,9 @@ func DB(ctx context.Context) *gorm.DB {
 
 // DB retrieves the active transaction from ctx or falls back to the base DB.
 func (r *Runner) DB(ctx context.Context) *gorm.DB {
+	if r == nil {
+		return nil
+	}
 	if tx := r.slot.FromContext(ctx); tx != nil {
 		return tx
 	}
@@ -109,6 +139,9 @@ func (r *Runner) Within(ctx context.Context, fn func(context.Context) error) err
 	if fn == nil {
 		return nil
 	}
+	if r == nil {
+		return gorm.ErrInvalidDB
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -119,18 +152,26 @@ func (r *Runner) Within(ctx context.Context, fn func(context.Context) error) err
 		return gorm.ErrInvalidDB
 	}
 
-	scopeCtx := scope.IntoContext(ctx, scope.New())
+	var activeCtx *txContext
 	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		txCtx := r.slot.IntoContext(scopeCtx, tx)
-		return fn(txCtx)
+		activeCtx = &txContext{
+			slotKey: r.slot.key,
+			tx:      tx,
+		}
+		activeCtx.Context = scope.IntoContext(ctx, &activeCtx.state)
+		if tx != nil && tx.Statement != nil {
+			tx.Statement.Context = activeCtx
+		}
+		return fn(activeCtx)
 	}); err != nil {
 		return err
 	}
 
-	hookCtx := r.slot.IntoContext(ctx, r.db.WithContext(ctx))
-	if err := scope.Run(scopeCtx, hookCtx); err != nil {
+	if activeCtx == nil {
+		return nil
+	}
+	if err := activeCtx.state.Run(ctx); err != nil {
 		return errors.Join(transaction.ErrAfterCommitFailed, err)
 	}
-
 	return nil
 }

@@ -53,13 +53,11 @@ func AfterCommit(ctx context.Context, hook Hook) error {
 	}
 
 	state, ok := scope.FromContext(ctx)
-	if !ok || state == nil {
+	if !ok {
 		return ErrAfterCommitOutsideTransaction
 	}
 
-	if err := state.Add(func(runCtx context.Context) error {
-		return hook(runCtx)
-	}); err != nil {
+	if err := state.Add((func(context.Context) error)(hook)); err != nil {
 		if errors.Is(err, scope.ErrClosed) {
 			return ErrAfterCommitClosed
 		}

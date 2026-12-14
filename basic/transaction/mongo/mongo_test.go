@@ -32,41 +32,60 @@ func testNilContext() context.Context {
 	return nil
 }
 
-func TestWithinRequiresClient(t *testing.T) {
+func TestWithinRequiresClientAndHandlesActiveMarkerWithNilRunner(t *testing.T) {
+	t.Parallel()
+
 	var runner *Runner
 
 	err := runner.Within(context.Background(), func(context.Context) error { return nil })
 	if !errors.Is(err, mongo.ErrClientDisconnected) {
 		t.Fatalf("Within() error = %v, want mongo.ErrClientDisconnected", err)
 	}
+
+	// Ensure a nil Runner does not panic even when ctx already carries another client's marker.
+	markedCtx := withMarker(context.Background(), &mongo.Client{})
+	err = mongo.WithSession(markedCtx, new(mongo.Session), func(sessCtx context.Context) error {
+		return runner.Within(sessCtx, func(context.Context) error { return nil })
+	})
+	if !errors.Is(err, mongo.ErrClientDisconnected) {
+		t.Fatalf("nilRunner.Within(markedCtx) error = %v, want mongo.ErrClientDisconnected", err)
+	}
 }
 
 func TestWithinAllowsNilContextAndNilFunc(t *testing.T) {
-	runner := New(nil)
+	t.Parallel()
+
+	runner := New(nil, nil)
 
 	if err := runner.Within(testNilContext(), nil); err != nil {
 		t.Fatalf("Within(nil, nil) error = %v", err)
 	}
+
+	activeRunner := New(&mongo.Client{})
+	activeRunner.startSession = func(
+		_ *mongo.Client,
+		_ ...options.Lister[options.SessionOptions],
+	) (transactionSessionRunner, error) {
+		return &fakeTransactionRunner{session: new(mongo.Session)}, nil
+	}
+	if err := activeRunner.Within(testNilContext(), func(txCtx context.Context) error {
+		if txCtx == nil {
+			t.Fatal("callback ctx = nil, want non-nil")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Within(nil, fn) error = %v", err)
+	}
 }
 
 func TestWithinPassesDefaultConfigAndCallbackContext(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+	t.Parallel()
 
 	sessionOpt := options.Session().SetDefaultTransactionOptions(options.Transaction())
 	txOpt := options.Transaction().SetReadConcern(readconcern.Majority())
 
-	fake := &fakeTransactionRunner{}
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
 	var gotSessionOptions []options.Lister[options.SessionOptions]
-	startSessionRunner = func(
-		_ *mongo.Client,
-		opts ...options.Lister[options.SessionOptions],
-	) (transactionSessionRunner, error) {
-		gotSessionOptions = append([]options.Lister[options.SessionOptions](nil), opts...)
-		return fake, nil
-	}
 
 	runner := New(
 		&mongo.Client{},
@@ -75,6 +94,13 @@ func TestWithinPassesDefaultConfigAndCallbackContext(t *testing.T) {
 			TransactionOptions: []options.Lister[options.TransactionOptions]{txOpt},
 		}),
 	)
+	runner.startSession = func(
+		_ *mongo.Client,
+		opts ...options.Lister[options.SessionOptions],
+	) (transactionSessionRunner, error) {
+		gotSessionOptions = append([]options.Lister[options.SessionOptions](nil), opts...)
+		return fake, nil
+	}
 
 	ctx := context.WithValue(context.Background(), testContextKey{}, "outer")
 	err := runner.Within(ctx, func(txCtx context.Context) error {
@@ -106,15 +132,14 @@ func TestWithinPassesDefaultConfigAndCallbackContext(t *testing.T) {
 	}
 }
 
-func TestWithinReusesExistingTransaction(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+func TestWithinReusesExistingTransactionDirectAndWrapped(t *testing.T) {
+	t.Parallel()
 
 	startCalls := 0
-	fake := &fakeTransactionRunner{}
-	startSessionRunner = func(
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
+
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
@@ -122,40 +147,94 @@ func TestWithinReusesExistingTransaction(t *testing.T) {
 		return fake, nil
 	}
 
-	runner := New(&mongo.Client{})
 	err := runner.Within(context.Background(), func(ctx context.Context) error {
-		return runner.Within(ctx, func(inner context.Context) error {
+		if err := runner.Within(ctx, func(inner context.Context) error {
 			if mongo.SessionFromContext(inner) == nil {
 				t.Fatal("SessionFromContext(inner) = nil, want active session")
 			}
 			return nil
+		}); err != nil {
+			return err
+		}
+
+		wrapped := context.WithValue(ctx, testContextKey{}, "wrapped")
+		return runner.Within(wrapped, func(inner context.Context) error {
+			if mongo.SessionFromContext(inner) == nil {
+				t.Fatal("SessionFromContext(wrapped inner) = nil, want active session")
+			}
+			return transaction.AfterCommit(inner, func(context.Context) error {
+				return nil
+			})
 		})
 	})
 	if err != nil {
 		t.Fatalf("Within() error = %v", err)
 	}
 	if startCalls != 1 {
-		t.Fatalf("startSessionRunner() calls = %d, want 1", startCalls)
+		t.Fatalf("startSession calls = %d, want 1", startCalls)
 	}
 }
 
-func TestWithinSkipsCommitHooksOnRollback(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+func TestWithinResetsHooksWhenWithTransactionRetries(t *testing.T) {
+	t.Parallel()
 
-	fake := &fakeTransactionRunner{}
-	startSessionRunner = func(
+	transientErr := errors.New("transient write conflict")
+	fake := &fakeTransactionRunner{
+		session:      new(mongo.Session),
+		retryOnError: transientErr,
+	}
+
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
 		return fake, nil
 	}
 
+	attempts := 0
+	var executed []string
+	err := runner.Within(context.Background(), func(txCtx context.Context) error {
+		attempts++
+		attemptLabel := "attempt-1"
+		if attempts == 2 {
+			attemptLabel = "attempt-2"
+		}
+		if err := transaction.AfterCommit(txCtx, func(context.Context) error {
+			executed = append(executed, attemptLabel)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if attempts == 1 {
+			return transientErr
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Within() error = %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("callback attempts = %d, want 2", attempts)
+	}
+	if len(executed) != 1 || executed[0] != "attempt-2" {
+		t.Fatalf("executed hooks = %v, want [attempt-2]", executed)
+	}
+}
+
+func TestWithinSkipsCommitHooksOnRollback(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
 	called := false
 	sentinel := errors.New("rollback")
 	runner := New(&mongo.Client{})
+	runner.startSession = func(
+		_ *mongo.Client,
+		_ ...options.Lister[options.SessionOptions],
+	) (transactionSessionRunner, error) {
+		return fake, nil
+	}
 
 	err := runner.Within(context.Background(), func(ctx context.Context) error {
 		if err := transaction.AfterCommit(ctx, func(context.Context) error {
@@ -175,22 +254,18 @@ func TestWithinSkipsCommitHooksOnRollback(t *testing.T) {
 }
 
 func TestWithinRunsCommitHooksInOrderAfterCommit(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+	t.Parallel()
 
-	fake := &fakeTransactionRunner{}
-	startSessionRunner = func(
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
+	order := make([]string, 0, 2)
+	ctx := context.WithValue(context.Background(), testContextKey{}, "outer")
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
 		return fake, nil
 	}
-
-	order := make([]string, 0, 2)
-	ctx := context.WithValue(context.Background(), testContextKey{}, "outer")
-	runner := New(&mongo.Client{})
 
 	err := runner.Within(ctx, func(txCtx context.Context) error {
 		if err := transaction.AfterCommit(txCtx, func(hookCtx context.Context) error {
@@ -222,21 +297,17 @@ func TestWithinRunsCommitHooksInOrderAfterCommit(t *testing.T) {
 }
 
 func TestWithinReturnsJoinedAfterCommitErrors(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+	t.Parallel()
 
-	fake := &fakeTransactionRunner{}
-	startSessionRunner = func(
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
+	hookErr := errors.New("hook failed")
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
 		return fake, nil
 	}
-
-	hookErr := errors.New("hook failed")
-	runner := New(&mongo.Client{})
 
 	err := runner.Within(context.Background(), func(ctx context.Context) error {
 		return transaction.AfterCommit(ctx, func(context.Context) error {
@@ -252,20 +323,17 @@ func TestWithinReturnsJoinedAfterCommitErrors(t *testing.T) {
 }
 
 func TestWithinReturnsStartSessionError(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+	t.Parallel()
 
 	sentinel := errors.New("start session failed")
-	startSessionRunner = func(
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
 		return nil, sentinel
 	}
 
-	runner := New(&mongo.Client{})
 	err := runner.Within(context.Background(), func(context.Context) error { return nil })
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("Within() error = %v, want sentinel", err)
@@ -273,15 +341,14 @@ func TestWithinReturnsStartSessionError(t *testing.T) {
 }
 
 func TestWithinDoesNotReuseMarkerWithoutSession(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+	t.Parallel()
 
 	startCalls := 0
-	fake := &fakeTransactionRunner{}
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
 	client := &mongo.Client{}
-	startSessionRunner = func(
+
+	runner := New(client)
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
@@ -289,7 +356,6 @@ func TestWithinDoesNotReuseMarkerWithoutSession(t *testing.T) {
 		return fake, nil
 	}
 
-	runner := New(client)
 	ctx := withMarker(context.Background(), client)
 	err := runner.Within(ctx, func(txCtx context.Context) error {
 		if mongo.SessionFromContext(txCtx) == nil {
@@ -301,19 +367,18 @@ func TestWithinDoesNotReuseMarkerWithoutSession(t *testing.T) {
 		t.Fatalf("Within() error = %v", err)
 	}
 	if startCalls != 1 {
-		t.Fatalf("startSessionRunner() calls = %d, want 1", startCalls)
+		t.Fatalf("startSession calls = %d, want 1", startCalls)
 	}
 }
 
 func TestWithinDoesNotReuseMarkerForDifferentClient(t *testing.T) {
-	original := startSessionRunner
-	defer func() {
-		startSessionRunner = original
-	}()
+	t.Parallel()
 
 	startCalls := 0
-	fake := &fakeTransactionRunner{}
-	startSessionRunner = func(
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
+
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
 		_ *mongo.Client,
 		_ ...options.Lister[options.SessionOptions],
 	) (transactionSessionRunner, error) {
@@ -321,7 +386,6 @@ func TestWithinDoesNotReuseMarkerForDifferentClient(t *testing.T) {
 		return fake, nil
 	}
 
-	runner := New(&mongo.Client{})
 	ctx := withMarker(context.Background(), &mongo.Client{})
 	err := mongo.WithSession(ctx, new(mongo.Session), func(sessionCtx context.Context) error {
 		return runner.Within(sessionCtx, func(txCtx context.Context) error {
@@ -335,11 +399,13 @@ func TestWithinDoesNotReuseMarkerForDifferentClient(t *testing.T) {
 		t.Fatalf("WithSession() error = %v", err)
 	}
 	if startCalls != 1 {
-		t.Fatalf("startSessionRunner() calls = %d, want 1", startCalls)
+		t.Fatalf("startSession calls = %d, want 1", startCalls)
 	}
 }
 
 func TestWithDefaultConfigClonesInput(t *testing.T) {
+	t.Parallel()
+
 	sessionOpt := options.Session().SetSnapshot(true)
 	txOpt := options.Transaction().SetReadConcern(readconcern.Majority())
 	cfg := Config{
@@ -373,40 +439,40 @@ func TestWithDefaultConfigClonesInput(t *testing.T) {
 	}
 }
 
-func TestMarkerHelpers(t *testing.T) {
-	if marker, ok := markerFromContext(testNilContext()); ok || marker.client != nil {
-		t.Fatalf("markerFromContext(nil) = (%v, %v), want (zero, false)", marker, ok)
+func TestMarkerHelpersAndRealClientOpenSession(t *testing.T) {
+	t.Parallel()
+
+	if client, ok := markerClientFromContext(testNilContext()); ok || client != nil {
+		t.Fatalf("markerClientFromContext(nil) = (%v, %v), want (nil, false)", client, ok)
 	}
 
-	client := &mongo.Client{}
+	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:27017"))
+	if err != nil {
+		t.Fatalf("mongo.Connect() error = %v", err)
+	}
+	defer func() {
+		_ = client.Disconnect(context.Background())
+	}()
+
 	ctx := withMarker(context.Background(), client)
-	marker, ok := markerFromContext(ctx)
-	if !ok {
-		t.Fatal("markerFromContext() ok = false, want true")
+	gotClient, ok := markerClientFromContext(ctx)
+	if !ok || gotClient != client {
+		t.Fatal("markerClientFromContext() did not return injected client")
 	}
-	if marker.client != client {
-		t.Fatal("marker client mismatch")
-	}
-}
 
-func TestMongoTransactionSessionRunnerEndSessionAllowsNilSession(t *testing.T) {
-	var runner mongoTransactionSessionRunner
-	runner.EndSession(context.Background())
-}
-
-func TestStartSessionRunnerRequiresClient(t *testing.T) {
-	runner, err := startSessionRunner(nil)
-	if !errors.Is(err, mongo.ErrClientDisconnected) {
-		t.Fatalf("startSessionRunner(nil) error = %v, want ErrClientDisconnected", err)
+	runner := New(client)
+	sess, err := runner.openSession()
+	if err != nil {
+		t.Fatalf("openSession() error = %v", err)
 	}
-	if runner != nil {
-		t.Fatalf("startSessionRunner(nil) runner = %v, want nil", runner)
-	}
+	sess.EndSession(context.Background())
 }
 
 type fakeTransactionRunner struct {
-	endCtx    context.Context
-	txOptions []options.Lister[options.TransactionOptions]
+	session      *mongo.Session
+	endCtx       context.Context
+	txOptions    []options.Lister[options.TransactionOptions]
+	retryOnError error
 }
 
 func (r *fakeTransactionRunner) EndSession(ctx context.Context) {
@@ -418,15 +484,97 @@ func (r *fakeTransactionRunner) WithTransaction(
 	fn func(context.Context) (any, error),
 	opts ...options.Lister[options.TransactionOptions],
 ) (any, error) {
-	r.txOptions = append([]options.Lister[options.TransactionOptions](nil), opts...)
+	if len(opts) > 0 {
+		r.txOptions = opts
+	}
 
-	var result any
-	err := mongo.WithSession(ctx, new(mongo.Session), func(sessionCtx context.Context) error {
-		var callErr error
-		result, callErr = fn(
-			context.WithValue(sessionCtx, testContextKey{}, ctx.Value(testContextKey{})),
-		)
-		return callErr
-	})
-	return result, err
+	sess := r.session
+	if sess == nil {
+		sess = new(mongo.Session)
+	}
+
+	for {
+		var result any
+		err := mongo.WithSession(ctx, sess, func(sessionCtx context.Context) error {
+			var callErr error
+			result, callErr = fn(sessionCtx)
+			return callErr
+		})
+		if err != nil && r.retryOnError != nil && errors.Is(err, r.retryOnError) {
+			r.retryOnError = nil
+			continue
+		}
+		return result, err
+	}
+}
+
+func nopMongoHook(context.Context) error {
+	return nil
+}
+
+func BenchmarkRunnerWithin_NoHooks(b *testing.B) {
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
+	runner := New(&mongo.Client{})
+	runner.startSession = func(
+		_ *mongo.Client,
+		_ ...options.Lister[options.SessionOptions],
+	) (transactionSessionRunner, error) {
+		return fake, nil
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := runner.Within(ctx, nopMongoHook); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRunnerWithin_WithConfigAndHooks(b *testing.B) {
+	fake := &fakeTransactionRunner{session: new(mongo.Session)}
+	runner := New(
+		&mongo.Client{},
+		WithDefaultConfig(Config{
+			SessionOptions:     []options.Lister[options.SessionOptions]{options.Session()},
+			TransactionOptions: []options.Lister[options.TransactionOptions]{options.Transaction()},
+		}),
+	)
+	runner.startSession = func(
+		_ *mongo.Client,
+		_ ...options.Lister[options.SessionOptions],
+	) (transactionSessionRunner, error) {
+		return fake, nil
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		err := runner.Within(ctx, func(txCtx context.Context) error {
+			if err := transaction.AfterCommit(txCtx, nopMongoHook); err != nil {
+				return err
+			}
+			return transaction.AfterCommit(txCtx, nopMongoHook)
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRunnerWithin_Nested(b *testing.B) {
+	client := &mongo.Client{}
+	runner := New(client)
+	sessCtx := mongo.NewSessionContext(context.Background(), new(mongo.Session))
+	txCtx := &txContext{
+		Context: sessCtx,
+		client:  client,
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := runner.Within(txCtx, nopMongoHook); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

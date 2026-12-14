@@ -94,9 +94,8 @@ runner := mongotx.New(
 )
 ```
 
-The adapter clones the provided option slices when the runner is configured and
-again when a transaction starts, so later caller mutations do not affect a
-running transaction.
+The adapter clones the provided option slices when the runner is configured, so
+later caller mutations do not affect transactions started by the runner.
 
 ## After-Commit Context
 

@@ -22,7 +22,22 @@ import (
 	"github.com/codesjoy/pkg/basic/transaction/internal/scope"
 )
 
+type benchCarrierContext struct {
+	context.Context
+	state scope.State
+}
+
+func (c *benchCarrierContext) TransactionScope() *scope.State {
+	return &c.state
+}
+
+func (c *benchCarrierContext) Value(key any) any {
+	return c.Context.Value(key)
+}
+
 func TestAfterCommitReturnsErrorWithoutScope(t *testing.T) {
+	t.Parallel()
+
 	err := AfterCommit(context.Background(), func(context.Context) error { return nil })
 	if !errors.Is(err, ErrAfterCommitOutsideTransaction) {
 		t.Fatalf("AfterCommit() error = %v, want ErrAfterCommitOutsideTransaction", err)
@@ -30,6 +45,8 @@ func TestAfterCommitReturnsErrorWithoutScope(t *testing.T) {
 }
 
 func TestAfterCommitReturnsErrorForNilHook(t *testing.T) {
+	t.Parallel()
+
 	ctx := scope.IntoContext(context.Background(), scope.New())
 
 	err := AfterCommit(ctx, nil)
@@ -39,7 +56,10 @@ func TestAfterCommitReturnsErrorForNilHook(t *testing.T) {
 }
 
 func TestAfterCommitRunsHooksInRegistrationOrder(t *testing.T) {
-	txCtx := scope.IntoContext(context.Background(), scope.New())
+	t.Parallel()
+
+	state := scope.New()
+	txCtx := scope.IntoContext(context.Background(), state)
 	order := make([]string, 0, 2)
 
 	if err := AfterCommit(txCtx, func(context.Context) error {
@@ -55,7 +75,7 @@ func TestAfterCommitRunsHooksInRegistrationOrder(t *testing.T) {
 		t.Fatalf("AfterCommit() error = %v", err)
 	}
 
-	if err := scope.Run(txCtx, context.Background()); err != nil {
+	if err := state.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	if len(order) != 2 || order[0] != "first" || order[1] != "second" {
@@ -64,7 +84,10 @@ func TestAfterCommitRunsHooksInRegistrationOrder(t *testing.T) {
 }
 
 func TestAfterCommitHooksRunOnlyOnce(t *testing.T) {
-	txCtx := scope.IntoContext(context.Background(), scope.New())
+	t.Parallel()
+
+	state := scope.New()
+	txCtx := scope.IntoContext(context.Background(), state)
 	calls := 0
 
 	if err := AfterCommit(txCtx, func(context.Context) error {
@@ -74,10 +97,10 @@ func TestAfterCommitHooksRunOnlyOnce(t *testing.T) {
 		t.Fatalf("AfterCommit() error = %v", err)
 	}
 
-	if err := scope.Run(txCtx, context.Background()); err != nil {
+	if err := state.Run(context.Background()); err != nil {
 		t.Fatalf("first Run() error = %v", err)
 	}
-	if err := scope.Run(txCtx, context.Background()); err != nil {
+	if err := state.Run(context.Background()); err != nil {
 		t.Fatalf("second Run() error = %v", err)
 	}
 	if calls != 1 {
@@ -86,9 +109,12 @@ func TestAfterCommitHooksRunOnlyOnce(t *testing.T) {
 }
 
 func TestAfterCommitReturnsErrorOnceScopeIsClosed(t *testing.T) {
-	txCtx := scope.IntoContext(context.Background(), scope.New())
+	t.Parallel()
 
-	if err := scope.Run(txCtx, context.Background()); err != nil {
+	state := scope.New()
+	txCtx := scope.IntoContext(context.Background(), state)
+
+	if err := state.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -99,7 +125,10 @@ func TestAfterCommitReturnsErrorOnceScopeIsClosed(t *testing.T) {
 }
 
 func TestAfterCommitAggregatesHookErrors(t *testing.T) {
-	txCtx := scope.IntoContext(context.Background(), scope.New())
+	t.Parallel()
+
+	state := scope.New()
+	txCtx := scope.IntoContext(context.Background(), state)
 	errFirst := errors.New("first hook failed")
 	errSecond := errors.New("second hook failed")
 
@@ -110,11 +139,43 @@ func TestAfterCommitAggregatesHookErrors(t *testing.T) {
 		t.Fatalf("AfterCommit() error = %v", err)
 	}
 
-	err := scope.Run(txCtx, context.Background())
+	err := state.Run(context.Background())
 	if !errors.Is(err, errFirst) {
 		t.Fatalf("Run() error = %v, want joined errFirst", err)
 	}
 	if !errors.Is(err, errSecond) {
 		t.Fatalf("Run() error = %v, want joined errSecond", err)
+	}
+}
+
+func nopHook(context.Context) error {
+	return nil
+}
+
+func BenchmarkAfterCommit_ZeroHooks(b *testing.B) {
+	base := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		carrier := benchCarrierContext{Context: base}
+		if err := carrier.state.Run(base); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAfterCommit_TwoInlineHooks(b *testing.B) {
+	base := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		carrier := &benchCarrierContext{Context: base}
+		if err := AfterCommit(carrier, nopHook); err != nil {
+			b.Fatal(err)
+		}
+		if err := AfterCommit(carrier, nopHook); err != nil {
+			b.Fatal(err)
+		}
+		if err := carrier.state.Run(base); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

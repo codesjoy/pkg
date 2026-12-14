@@ -35,8 +35,21 @@ type Option func(*Runner)
 
 type transactionMarkerKey struct{}
 
-type transactionMarker struct {
+type txContext struct {
+	context.Context
 	client *mongo.Client
+	state  scope.State
+}
+
+func (c *txContext) TransactionScope() *scope.State {
+	return &c.state
+}
+
+func (c *txContext) Value(key any) any {
+	if _, ok := key.(transactionMarkerKey); ok {
+		return c.client
+	}
+	return c.Context.Value(key)
 }
 
 type transactionSessionRunner interface {
@@ -48,14 +61,14 @@ type transactionSessionRunner interface {
 	) (any, error)
 }
 
-type mongoTransactionSessionRunner struct {
-	session *mongo.Session
-}
-
 // Runner executes REQUIRED transactions over the MongoDB driver.
 type Runner struct {
-	client *mongo.Client
-	cfg    Config
+	client       *mongo.Client
+	cfg          Config
+	startSession func(
+		*mongo.Client,
+		...options.Lister[options.SessionOptions],
+	) (transactionSessionRunner, error)
 }
 
 // New constructs a REQUIRED transaction runner over a MongoDB client.
@@ -82,44 +95,63 @@ func (r *Runner) Within(ctx context.Context, fn func(context.Context) error) err
 	if fn == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if marker, ok := markerFromContext(ctx); ok && marker.client == r.client &&
-		mongo.SessionFromContext(ctx) != nil {
-		return fn(ctx)
-	}
 	if r == nil || r.client == nil {
 		return mongo.ErrClientDisconnected
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.hasActiveTransaction(ctx) {
+		return fn(ctx)
+	}
 
-	cfg := cloneConfig(r.cfg)
-	txScope := scope.New()
-	scopeCtx := scope.IntoContext(ctx, txScope)
-
-	runner, err := startSessionRunner(r.client, cfg.SessionOptions...)
+	sessionRunner, err := r.openSession(r.cfg.SessionOptions...)
 	if err != nil {
 		return err
 	}
-	defer runner.EndSession(ctx)
+	defer sessionRunner.EndSession(ctx)
 
-	_, err = runner.WithTransaction(
+	var committedScope *scope.State
+	_, err = sessionRunner.WithTransaction(
 		ctx,
-		func(txCtx context.Context) (any, error) {
-			txCtx = scope.IntoContext(txCtx, txScope)
-			txCtx = withMarker(txCtx, r.client)
-			return nil, fn(txCtx)
+		func(sessCtx context.Context) (any, error) {
+			attemptCtx := &txContext{
+				client: r.client,
+			}
+			attemptCtx.Context = scope.IntoContext(sessCtx, &attemptCtx.state)
+			committedScope = &attemptCtx.state
+			return nil, fn(attemptCtx)
 		},
-		cfg.TransactionOptions...,
+		r.cfg.TransactionOptions...,
 	)
 	if err != nil {
 		return err
 	}
 
-	if err := scope.Run(scopeCtx, ctx); err != nil {
+	if committedScope == nil {
+		return nil
+	}
+	if err := committedScope.Run(ctx); err != nil {
 		return errors.Join(transaction.ErrAfterCommitFailed, err)
 	}
 	return nil
+}
+
+func (r *Runner) openSession(
+	opts ...options.Lister[options.SessionOptions],
+) (transactionSessionRunner, error) {
+	if r.startSession != nil {
+		return r.startSession(r.client, opts...)
+	}
+	return r.client.StartSession(opts...)
+}
+
+func (r *Runner) hasActiveTransaction(ctx context.Context) bool {
+	if tc, ok := ctx.(*txContext); ok {
+		return tc.client == r.client && mongo.SessionFromContext(tc.Context) != nil
+	}
+	client, ok := markerClientFromContext(ctx)
+	return ok && client == r.client && mongo.SessionFromContext(ctx) != nil
 }
 
 func cloneConfig(cfg Config) Config {
@@ -127,7 +159,8 @@ func cloneConfig(cfg Config) Config {
 	if len(cfg.SessionOptions) > 0 {
 		cloned.SessionOptions = append(
 			[]options.Lister[options.SessionOptions](nil),
-			cfg.SessionOptions...)
+			cfg.SessionOptions...,
+		)
 	}
 	if len(cfg.TransactionOptions) > 0 {
 		cloned.TransactionOptions = append(
@@ -139,42 +172,13 @@ func cloneConfig(cfg Config) Config {
 }
 
 func withMarker(ctx context.Context, client *mongo.Client) context.Context {
-	return context.WithValue(ctx, transactionMarkerKey{}, transactionMarker{client: client})
+	return context.WithValue(ctx, transactionMarkerKey{}, client)
 }
 
-func markerFromContext(ctx context.Context) (transactionMarker, bool) {
+func markerClientFromContext(ctx context.Context) (*mongo.Client, bool) {
 	if ctx == nil {
-		return transactionMarker{}, false
+		return nil, false
 	}
-	marker, ok := ctx.Value(transactionMarkerKey{}).(transactionMarker)
-	return marker, ok
-}
-
-func (r mongoTransactionSessionRunner) EndSession(ctx context.Context) {
-	if r.session == nil {
-		return
-	}
-	r.session.EndSession(ctx)
-}
-
-func (r mongoTransactionSessionRunner) WithTransaction(
-	ctx context.Context,
-	fn func(context.Context) (any, error),
-	opts ...options.Lister[options.TransactionOptions],
-) (any, error) {
-	return r.session.WithTransaction(ctx, fn, opts...)
-}
-
-var startSessionRunner = func(
-	client *mongo.Client,
-	opts ...options.Lister[options.SessionOptions],
-) (transactionSessionRunner, error) {
-	if client == nil {
-		return nil, mongo.ErrClientDisconnected
-	}
-	session, err := client.StartSession(opts...)
-	if err != nil {
-		return nil, err
-	}
-	return mongoTransactionSessionRunner{session: session}, nil
+	client, ok := ctx.Value(transactionMarkerKey{}).(*mongo.Client)
+	return client, ok && client != nil
 }
