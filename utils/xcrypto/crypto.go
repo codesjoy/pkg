@@ -30,9 +30,27 @@
 package xcrypto
 
 import (
-	"crypto/hmac"
 	"crypto/sha256"
+	"hash"
+	"sync"
 )
+
+type hmacSHA256State struct {
+	inner  hash.Hash
+	outer  hash.Hash
+	ipad   [sha256.BlockSize]byte
+	opad   [sha256.BlockSize]byte
+	sumBuf [sha256.Size]byte
+}
+
+var hmacSHA256Pool = sync.Pool{
+	New: func() any {
+		return &hmacSHA256State{
+			inner: sha256.New(),
+			outer: sha256.New(),
+		}
+	},
+}
 
 // HMACSHA256 computes a HMAC-SHA256 hash of the data using the provided key.
 //
@@ -47,27 +65,54 @@ import (
 // Returns:
 //   - []byte: The 32-byte HMAC-SHA256 digest.
 //
-// The returned hash can be used for:
-//   - Verifying data integrity
-//   - Authenticating API requests
-//   - Generating secure tokens
-//
-// Example:
-//
-//	key := []byte("32-byte-secret-key-1234567890abcd")
-//	data := []byte("message to authenticate")
-//	mac := HMACSHA256(key, data)
-//
-//	// To verify later (timing-safe comparison):
-//	expectedMAC := HMACSHA256(key, data)
-//	if hmac.Equal(mac, expectedMAC) {
-//	    // Valid
-//	}
-//
 // Note: For timing-safe verification, always use hmac.Equal() to compare
-// HMAC values to prevent timing attacks.
+// HMAC values to prevent timing attacks. For zero-allocation hot paths,
+// prefer AppendHMACSHA256 with a preallocated destination buffer.
 func HMACSHA256(key []byte, data []byte) []byte {
-	hash := hmac.New(sha256.New, key)
-	hash.Write(data)
-	return hash.Sum(nil)
+	return AppendHMACSHA256(make([]byte, 0, sha256.Size), key, data)
+}
+
+// AppendHMACSHA256 computes the HMAC-SHA256 digest of data using key,
+// appends the 32-byte result to dst, and returns the extended slice.
+//
+// When dst has at least 32 bytes of remaining capacity (for example,
+// var buf [32]byte; mac := AppendHMACSHA256(buf[:0], key, data)),
+// AppendHMACSHA256 performs zero heap allocations.
+func AppendHMACSHA256(dst, key, data []byte) []byte {
+	st := hmacSHA256Pool.Get().(*hmacSHA256State)
+	st.inner.Reset()
+	st.outer.Reset()
+
+	if len(key) > sha256.BlockSize {
+		_, _ = st.outer.Write(key)
+		key = st.outer.Sum(st.sumBuf[:0])
+		st.outer.Reset()
+	}
+
+	for i := range st.ipad {
+		st.ipad[i] = 0x36
+		st.opad[i] = 0x5c
+	}
+	for i, b := range key {
+		st.ipad[i] ^= b
+		st.opad[i] ^= b
+	}
+
+	_, _ = st.inner.Write(st.ipad[:])
+	_, _ = st.inner.Write(data)
+	innerDigest := st.inner.Sum(st.sumBuf[:0])
+
+	_, _ = st.outer.Write(st.opad[:])
+	_, _ = st.outer.Write(innerDigest)
+	out := st.outer.Sum(dst)
+
+	// Scrub key-derived state before returning the object to the pool.
+	clear(st.ipad[:])
+	clear(st.opad[:])
+	clear(st.sumBuf[:])
+	st.inner.Reset()
+	st.outer.Reset()
+	hmacSHA256Pool.Put(st)
+
+	return out
 }

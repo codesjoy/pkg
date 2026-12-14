@@ -22,7 +22,9 @@ import (
 )
 
 const (
-	base = int64(62)
+	base               = uint64(62)
+	maxDecodeBeforeMul = math.MaxInt64 / 62
+	maxDecodeLastDigit = math.MaxInt64 % 62
 
 	// Alphabet is the character set used by this package.
 	Alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -41,13 +43,13 @@ var (
 
 var decodeTable = initDecodeTable()
 
-func initDecodeTable() [256]int16 {
-	var table [256]int16
+func initDecodeTable() [256]int8 {
+	var table [256]int8
 	for i := range table {
 		table[i] = -1
 	}
-	for i := range Alphabet {
-		table[Alphabet[i]] = int16(i)
+	for i := 0; i < len(Alphabet); i++ {
+		table[Alphabet[i]] = int8(i)
 	}
 	return table
 }
@@ -57,40 +59,56 @@ func EncodeInt64(n int64) (string, error) {
 	if n < 0 {
 		return "", ErrNegativeNumber
 	}
-	if n == 0 {
-		return string(Alphabet[0]), nil
+	if n < 62 {
+		return Alphabet[n : n+1], nil
 	}
 
 	var buf [11]byte
 	idx := len(buf)
-	for n > 0 {
+	un := uint64(n)
+	for un >= base {
 		idx--
-		buf[idx] = Alphabet[int(n%base)]
-		n /= base
+		q := un / base
+		buf[idx] = Alphabet[un-q*base]
+		un = q
 	}
+	idx--
+	buf[idx] = Alphabet[un]
 
 	return string(buf[idx:]), nil
 }
 
 // DecodeInt64 converts a base62 string back to int64.
 func DecodeInt64(s string) (int64, error) {
-	if s == "" {
+	n := len(s)
+	if n == 0 {
 		return 0, ErrEmptyString
 	}
 
 	var result int64
-	for i := range s {
-		digit := decodeTable[s[i]]
+	// Up to 10 base62 digits cannot overflow int64 (62^10 - 1 < math.MaxInt64).
+	fastEnd := min(n, 10)
+	for i := 0; i < fastEnd; i++ {
+		c := s[i]
+		digit := decodeTable[c]
 		if digit < 0 {
-			return 0, fmt.Errorf("%w: %q at index %d", ErrInvalidCharacter, s[i], i)
+			return 0, fmt.Errorf("%w: %q at index %d", ErrInvalidCharacter, c, i)
+		}
+		result = result*62 + int64(digit)
+	}
+
+	for i := fastEnd; i < n; i++ {
+		c := s[i]
+		digit := decodeTable[c]
+		if digit < 0 {
+			return 0, fmt.Errorf("%w: %q at index %d", ErrInvalidCharacter, c, i)
 		}
 
 		d := int64(digit)
-		if result > (math.MaxInt64-d)/base {
+		if result > maxDecodeBeforeMul || (result == maxDecodeBeforeMul && d > maxDecodeLastDigit) {
 			return 0, ErrOverflow
 		}
-
-		result = result*base + d
+		result = result*62 + d
 	}
 
 	return result, nil

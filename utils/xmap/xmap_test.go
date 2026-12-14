@@ -147,6 +147,35 @@ func TestMergeStringMap(t *testing.T) {
 			src:  nil,
 			want: map[string]interface{}{"key": "value"},
 		},
+		{
+			name: "scalar types override matching types and ignore mismatches",
+			dst: map[string]interface{}{
+				"b":   false,
+				"f":   1.5,
+				"i64": int64(10),
+				"sl":  []string{"a"},
+			},
+			src: []map[string]interface{}{
+				{
+					"b":   true,
+					"f":   2.5,
+					"i64": int64(20),
+					"sl":  []string{"b"},
+				},
+				{
+					"b":   "not-bool",
+					"f":   "not-float",
+					"i64": "not-int64",
+					"sl":  123,
+				},
+			},
+			want: map[string]interface{}{
+				"b":   true,
+				"f":   2.5,
+				"i64": int64(20),
+				"sl":  []string{"b"},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -171,14 +200,32 @@ func TestToMapStringInterface(t *testing.T) {
 		{
 			name: "mixed keys",
 			src: map[interface{}]interface{}{
-				"string": "value",
-				123:      "int",
-				true:     "bool",
-				3.14:     "float",
+				"string":    "value",
+				123:         "int",
+				int8(-8):    "int8",
+				int16(16):   "int16",
+				int32(32):   "int32",
+				int64(64):   "int64",
+				uint(1):     "uint",
+				uint8(8):    "uint8",
+				uint16(160): "uint16",
+				uint32(320): "uint32",
+				uint64(640): "uint64",
+				true:        "bool",
+				3.14:        "float",
 			},
 			want: map[string]interface{}{
 				"string": "value",
 				"123":    "int",
+				"-8":     "int8",
+				"16":     "int16",
+				"32":     "int32",
+				"64":     "int64",
+				"1":      "uint",
+				"8":      "uint8",
+				"160":    "uint16",
+				"320":    "uint32",
+				"640":    "uint64",
 				"true":   "bool",
 				"3.14":   "float",
 			},
@@ -362,11 +409,103 @@ func TestDeepSearchInMap(t *testing.T) {
 			t.Fatalf("empty path should return a copy, original mutated to %v", m["key"])
 		}
 	})
+
+	t.Run("empty path on nil map returns empty map", func(t *testing.T) {
+		t.Parallel()
+
+		got, ok := DeepSearchInMap(nil).(map[string]interface{})
+		if !ok || got == nil || len(got) != 0 {
+			t.Fatalf("DeepSearchInMap(nil) = %#v, want non-nil empty map", got)
+		}
+	})
 }
 
 func assertDeepEqual(t *testing.T, got, want interface{}) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func BenchmarkToMapStringInterface(b *testing.B) {
+	src := map[interface{}]interface{}{
+		"host":    "0.0.0.0",
+		"port":    8080,
+		"enabled": true,
+		123:       "numeric",
+		true:      "boolean",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ToMapStringInterface(src)
+	}
+}
+
+func BenchmarkCoverInterfaceMapToStringMap_Clean(b *testing.B) {
+	src := map[string]interface{}{
+		"host": "0.0.0.0",
+		"port": 8080,
+		"db": map[string]interface{}{
+			"host": "localhost",
+			"port": 5432,
+		},
+		"tags": []interface{}{"a", "b", "c"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		CoverInterfaceMapToStringMap(src)
+	}
+}
+
+func BenchmarkCoverInterfaceMapToStringMap_Mixed(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		src := map[string]interface{}{
+			"simple": "value",
+			"nested": map[interface{}]interface{}{
+				"host": "localhost",
+				"port": 5432,
+			},
+		}
+		CoverInterfaceMapToStringMap(src)
+	}
+}
+
+func BenchmarkMergeStringMap(b *testing.B) {
+	override := map[string]interface{}{
+		"server": map[string]interface{}{
+			"port": 9000,
+		},
+		"database": map[string]interface{}{
+			"host": "db.example.com",
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dst := map[string]interface{}{
+			"server": map[string]interface{}{
+				"host": "0.0.0.0",
+				"port": 8080,
+			},
+			"database": map[string]interface{}{
+				"host": "localhost",
+				"port": 5432,
+			},
+		}
+		MergeStringMap(dst, override)
+	}
+}
+
+func BenchmarkDeepSearchInMap_EmptyPath(b *testing.B) {
+	m := map[string]interface{}{
+		"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = DeepSearchInMap(m)
 	}
 }

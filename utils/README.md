@@ -95,10 +95,16 @@ expectedMAC := xcrypto.HMACSHA256(key, data)
 if hmac.Equal(mac, expectedMAC) {
     // Valid - data integrity confirmed
 }
+
+// Zero-allocation append into a caller-provided buffer
+var dst [32]byte
+zeroAllocMAC := xcrypto.AppendHMACSHA256(dst[:0], key, data)
+_ = zeroAllocMAC
 ```
 
 **API:**
 - `HMACSHA256(key []byte, data []byte) []byte` - Compute HMAC-SHA256 hash
+- `AppendHMACSHA256(dst, key, data []byte) []byte` - Append 32-byte HMAC-SHA256 hash to `dst` with zero allocations when capacity suffices
 
 **Security Best Practices:**
 - Use cryptographically secure random key generators (crypto/rand)
@@ -508,23 +514,28 @@ utils/
 
 All packages are optimized for performance:
 
-- **base62**: Efficient encoding/decoding with precomputed lookup tables
-- **xcrypto**: Direct crypto/hmac and crypto/sha256 usage
-- **cookie**: Zero-allocation parsing where possible
-- **xemail**: Precompiled regex pattern
-- **xgo**: Minimal overhead panic recovery
-- **xmap**: Recursive merge and map normalization helpers
-- **xnet**: netip-based filtering and safe random listen helpers
-- **xsync**: Reusable event/queue/serializer concurrency primitives
+- **base62**: Precomputed `[256]int8` table, constant-slice small-integer encoding, and division-free overflow checks
+- **xcrypto**: Pooled SHA-256 state with key-pad scrubbing and zero-allocation `AppendHMACSHA256`
+- **cookie**: Contiguous slab allocation (`O(1)` allocs), SIMD delimiter scanning, and packed string formatting
+- **xemail**: Single-pass ASCII state machine backed by a 256-byte character-class bitmask table
+- **xgo**: Direct goroutine dispatch without adapter closure allocations
+- **xmap**: Fast-path key formatting, dirty-tracked single-pass normalization, and `maps.Clone` shallow copies
+- **xnet**: Single-pass `O(N)` zero-allocation candidate selection and map-free `SortFunc` + `Compact` deduplication
+- **xsync**: Power-of-two ring buffer with adaptive shrinking (`0 allocs/op` steady state) and lock-free `Event` fast paths
 
-Benchmark results on typical hardware:
+Benchmark results on Apple M3 (Go 1.25):
 
 ```
-BenchmarkEncodeInt64-8     100000000    10.2 ns/op
-BenchmarkDecodeInt64-8     100000000    12.5 ns/op
-BenchmarkHMACSHA256-8       5000000    285 ns/op
-BenchmarkGetCookie_Hit-8   30000000     45.2 ns/op
-BenchmarkParse-8           10000000    156 ns/op
+BenchmarkEncodeInt64-8                27489252     12.1 ns/op       5 B/op   1 allocs/op
+BenchmarkDecodeInt64-8                95775476      3.8 ns/op       0 B/op   0 allocs/op
+BenchmarkHMACSHA256_Small-8            2140656    149.7 ns/op      32 B/op   1 allocs/op
+BenchmarkAppendHMACSHA256_Small-8      2551599    140.8 ns/op       0 B/op   0 allocs/op
+BenchmarkGetCookie_Miss-8              9675435     36.2 ns/op       0 B/op   0 allocs/op
+BenchmarkParse-8                       2743410    129.1 ns/op     800 B/op   2 allocs/op
+BenchmarkFormat-8                      3975667     87.5 ns/op     112 B/op   2 allocs/op
+BenchmarkIsValidEmail_Valid-8         18690334     17.8 ns/op       0 B/op   0 allocs/op
+BenchmarkUnbounded_PingPong-8         49158501      7.2 ns/op       0 B/op   0 allocs/op
+BenchmarkEvent_HasFired-8           1000000000      0.32 ns/op      0 B/op   0 allocs/op
 ```
 
 ## Best Practices

@@ -185,3 +185,83 @@ func TestUnboundedConcurrentWriters(t *testing.T) {
 		t.Fatalf("Len() after drain = %d; want 0", got)
 	}
 }
+
+func TestUnboundedWrapAroundAndShrink(t *testing.T) {
+	t.Parallel()
+
+	q := NewUnbounded[int]()
+	// Advance head/tail so the ring wraps across the end of the buffer.
+	for i := 0; i < 12; i++ {
+		if err := q.Put(i); err != nil {
+			t.Fatalf("Put(%d) error = %v", i, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		got, ok := q.TryGet()
+		if !ok || got != i {
+			t.Fatalf("TryGet() = (%d, %v); want (%d, true)", got, ok, i)
+		}
+	}
+
+	// Burst across wrap boundary to trigger multiple grows, then drain to verify shrinking.
+	const burst = 500
+	for i := 12; i < 12+burst; i++ {
+		if err := q.Put(i); err != nil {
+			t.Fatalf("Put(%d) error = %v", i, err)
+		}
+	}
+	if len(q.buf) < burst {
+		t.Fatalf("ring buffer capacity = %d; expected >= %d", len(q.buf), burst)
+	}
+
+	for want := 10; want < 12+burst; want++ {
+		got, ok := q.Get()
+		if !ok || got != want {
+			t.Fatalf("Get() = (%d, %v); want (%d, true)", got, ok, want)
+		}
+	}
+
+	if len(q.buf) != minUnboundedCap {
+		t.Fatalf("ring buffer capacity after drain = %d; want %d", len(q.buf), minUnboundedCap)
+	}
+
+	q.Close()
+	if q.buf != nil {
+		t.Fatal("expected ring buffer to be released after Close on empty queue")
+	}
+}
+
+func BenchmarkUnbounded_PingPong(b *testing.B) {
+	q := NewUnbounded[int]()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = q.Put(i)
+		_, _ = q.Get()
+	}
+}
+
+func BenchmarkUnbounded_SteadyBacklog(b *testing.B) {
+	q := NewUnbounded[int]()
+	for i := 0; i < 8; i++ {
+		_ = q.Put(i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = q.Put(i)
+		_, _ = q.TryGet()
+	}
+}
+
+func BenchmarkUnbounded_BurstDrain(b *testing.B) {
+	q := NewUnbounded[int]()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		for j := 0; j < 64; j++ {
+			_ = q.Put(j)
+		}
+		for j := 0; j < 64; j++ {
+			_, _ = q.TryGet()
+		}
+	}
+}

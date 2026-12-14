@@ -17,7 +17,9 @@ package xmap
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"strconv"
 )
 
 // MergeStringMap recursively merges source maps into dst.
@@ -35,29 +37,56 @@ func MergeStringMap(dst map[string]interface{}, src ...map[string]interface{}) {
 
 func mergeStringMap(dest, src map[string]interface{}) {
 	for sk, sv := range src {
-		tv, ok := dest[sk]
-		if !ok {
-			dest[sk] = sv
-			continue
-		}
+		mergeEntry(dest, sk, sv)
+	}
+}
 
-		svType := reflect.TypeOf(sv)
-		tvType := reflect.TypeOf(tv)
-		if svType != tvType {
-			continue
-		}
+func mergeInterfaceMap(dest map[string]interface{}, src map[interface{}]interface{}) {
+	for ik, sv := range src {
+		mergeEntry(dest, formatKey(ik), sv)
+	}
+}
 
-		switch ttv := tv.(type) {
-		case map[interface{}]interface{}:
-			tsv := sv.(map[interface{}]interface{})
-			ssv := ToMapStringInterface(tsv)
+func mergeEntry(dest map[string]interface{}, sk string, sv interface{}) {
+	tv, ok := dest[sk]
+	if !ok {
+		dest[sk] = sv
+		return
+	}
+
+	switch ttv := tv.(type) {
+	case map[string]interface{}:
+		if tsv, ok := sv.(map[string]interface{}); ok {
+			mergeStringMap(ttv, tsv)
+		}
+	case map[interface{}]interface{}:
+		if tsv, ok := sv.(map[interface{}]interface{}); ok {
 			stv := ToMapStringInterface(ttv)
-			mergeStringMap(stv, ssv)
+			mergeInterfaceMap(stv, tsv)
 			dest[sk] = stv
-		case map[string]interface{}:
-			mergeStringMap(ttv, sv.(map[string]interface{}))
-			dest[sk] = ttv
-		default:
+		}
+	case string:
+		if _, ok := sv.(string); ok {
+			dest[sk] = sv
+		}
+	case int:
+		if _, ok := sv.(int); ok {
+			dest[sk] = sv
+		}
+	case bool:
+		if _, ok := sv.(bool); ok {
+			dest[sk] = sv
+		}
+	case float64:
+		if _, ok := sv.(float64); ok {
+			dest[sk] = sv
+		}
+	case int64:
+		if _, ok := sv.(int64); ok {
+			dest[sk] = sv
+		}
+	default:
+		if reflect.TypeOf(sv) == reflect.TypeOf(tv) {
 			dest[sk] = sv
 		}
 	}
@@ -67,34 +96,72 @@ func mergeStringMap(dest, src map[string]interface{}) {
 func ToMapStringInterface(src map[interface{}]interface{}) map[string]interface{} {
 	tgt := make(map[string]interface{}, len(src))
 	for k, v := range src {
-		tgt[fmt.Sprintf("%v", k)] = v
+		tgt[formatKey(k)] = v
 	}
 	return tgt
+}
+
+func formatKey(k interface{}) string {
+	switch v := k.(type) {
+	case string:
+		return v
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case int16:
+		return strconv.FormatInt(int64(v), 10)
+	case int8:
+		return strconv.FormatInt(int64(v), 10)
+	case uint:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(v), 10)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		return fmt.Sprintf("%v", k)
+	}
 }
 
 // CoverInterfaceMapToStringMap recursively normalizes nested maps to map[string]interface{}.
 func CoverInterfaceMapToStringMap(src map[string]interface{}) {
 	for k, v := range src {
-		src[k] = normalizeValue(v)
+		if nv, changed := normalizeValue(v); changed {
+			src[k] = nv
+		}
 	}
 }
 
-func normalizeValue(v interface{}) interface{} {
+func normalizeValue(v interface{}) (interface{}, bool) {
 	switch item := v.(type) {
 	case map[interface{}]interface{}:
-		normalized := ToMapStringInterface(item)
-		CoverInterfaceMapToStringMap(normalized)
-		return normalized
+		normalized := make(map[string]interface{}, len(item))
+		for k, val := range item {
+			nv, _ := normalizeValue(val)
+			normalized[formatKey(k)] = nv
+		}
+		return normalized, true
 	case map[string]interface{}:
 		CoverInterfaceMapToStringMap(item)
-		return item
+		return v, false
 	case []interface{}:
-		for i := range item {
-			item[i] = normalizeValue(item[i])
+		for i, elem := range item {
+			if nv, changed := normalizeValue(elem); changed {
+				item[i] = nv
+			}
 		}
-		return item
+		return v, false
 	default:
-		return v
+		return v, false
 	}
 }
 
@@ -104,11 +171,10 @@ func normalizeValue(v interface{}) interface{} {
 // If any intermediate path is missing or non-map, it returns nil.
 func DeepSearchInMap(m map[string]interface{}, paths ...string) interface{} {
 	if len(paths) == 0 {
-		tmp := make(map[string]interface{}, len(m))
-		for k, v := range m {
-			tmp[k] = v
+		if m == nil {
+			return make(map[string]interface{})
 		}
-		return tmp
+		return maps.Clone(m)
 	}
 
 	tmp := m

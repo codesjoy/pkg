@@ -208,6 +208,31 @@ func TestFormat(t *testing.T) {
 			input: nil,
 			want:  []string{},
 		},
+		{
+			name: "response attributes and special values match stdlib String",
+			input: []*http.Cookie{
+				{ //nolint:gosec // test fixture
+					Name:     "session",
+					Value:    "has space",
+					Path:     "/",
+					HttpOnly: true,
+				},
+				{ //nolint:gosec // test fixture
+					Name:   "quoted",
+					Value:  "plain",
+					Quoted: true,
+				},
+				{ //nolint:gosec // test fixture
+					Name:  "bad name",
+					Value: "x",
+				},
+			},
+			want: []string{
+				"session=\"has space\"; Path=/; HttpOnly",
+				"quoted=\"plain\"",
+				"",
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -276,4 +301,24 @@ func BenchmarkFormat(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = Format(cookies)
 	}
+}
+
+func FuzzFormatEquivalence(f *testing.F) {
+	f.Add("session", "abc123", false, "", false)
+	f.Add("token", "a b,c", false, "/api", true)
+	f.Add("bad=name", "val;ue", true, "", false)
+
+	f.Fuzz(func(t *testing.T, name, value string, quoted bool, path string, httpOnly bool) {
+		c := &http.Cookie{ //nolint:gosec // fuzz input
+			Name:     name,
+			Value:    value,
+			Quoted:   quoted,
+			Path:     path,
+			HttpOnly: httpOnly,
+		}
+		got := Format([]*http.Cookie{c})
+		if len(got) != 1 || got[0] != c.String() {
+			t.Fatalf("Format(%#v) = %q, want %q", c, got, c.String())
+		}
+	})
 }

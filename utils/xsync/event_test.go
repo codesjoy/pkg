@@ -112,3 +112,24 @@ func TestEventWait(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkEvent_HasFired(b *testing.B) {
+	e := NewEvent()
+	e.Fire()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = e.HasFired()
+	}
+}
+
+func BenchmarkEvent_WaitFired(b *testing.B) {
+	e := NewEvent()
+	e.Fire()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = e.Wait(ctx)
+	}
+}

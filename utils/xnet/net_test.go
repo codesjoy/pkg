@@ -204,6 +204,21 @@ func TestSelectLocalAddr_CanceledContext(t *testing.T) {
 	}
 }
 
+func TestSelectLocalAddr_MatchesListAndSelect(t *testing.T) {
+	t.Parallel()
+
+	opts := LocalAddrOptions{IncludeLoopback: true, IncludeLinkLocal: true}
+	listed, err := ListLocalAddrs(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("ListLocalAddrs() error = %v", err)
+	}
+	want, wantErr := selectFromCandidates(listed, opts)
+	got, gotErr := SelectLocalAddr(context.Background(), opts)
+	if !errors.Is(gotErr, wantErr) || got != want {
+		t.Fatalf("SelectLocalAddr() = (%s, %v), want (%s, %v)", got, gotErr, want, wantErr)
+	}
+}
+
 func TestListenTCPRandom(t *testing.T) {
 	t.Parallel()
 
@@ -325,4 +340,41 @@ func isIPv6Unsupported(err error) bool {
 		}
 	}
 	return false
+}
+
+func BenchmarkFilterAndSortAddrs(b *testing.B) {
+	raw := []netip.Addr{
+		netip.MustParseAddr("0.0.0.0"),
+		netip.MustParseAddr("::"),
+		netip.MustParseAddr("::ffff:10.0.0.1"),
+		netip.MustParseAddr("10.0.0.2"),
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("::1"),
+		netip.MustParseAddr("fe80::1"),
+		netip.MustParseAddr("2001:db8::2"),
+		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("2001:db8::1"),
+	}
+	opts := LocalAddrOptions{IncludeLoopback: true, IncludeLinkLocal: true}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = filterAndSortAddrs(raw, opts)
+	}
+}
+
+func BenchmarkSelectFromCandidates(b *testing.B) {
+	candidates := []netip.Addr{
+		netip.MustParseAddr("8.8.8.8"),
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("10.0.0.2"),
+		netip.MustParseAddr("100.64.1.2"),
+		netip.MustParseAddr("2001:4860:4860::8888"),
+	}
+	opts := LocalAddrOptions{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = selectFromCandidates(candidates, opts)
+	}
 }

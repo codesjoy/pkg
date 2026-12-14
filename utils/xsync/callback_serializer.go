@@ -49,8 +49,11 @@ func NewSerializer(ctx context.Context) *Serializer {
 		done:  make(chan struct{}),
 	}
 
-	context.AfterFunc(ctx, s.Close)
-	go s.run()
+	var stopAfterFunc func() bool
+	if ctx.Done() != nil {
+		stopAfterFunc = context.AfterFunc(ctx, s.Close)
+	}
+	go s.run(stopAfterFunc)
 	return s
 }
 
@@ -81,7 +84,10 @@ func (s *Serializer) Done() <-chan struct{} {
 	return s.done
 }
 
-func (s *Serializer) run() {
+func (s *Serializer) run(stopAfterFunc func() bool) {
+	if stopAfterFunc != nil {
+		defer stopAfterFunc()
+	}
 	defer close(s.done)
 
 	for {
@@ -95,16 +101,15 @@ func (s *Serializer) run() {
 
 func (s *Serializer) invoke(cb func(context.Context)) {
 	defer func() {
-		s.logPanic(recover())
+		if recovered := recover(); recovered != nil {
+			s.logPanic(recovered)
+		}
 	}()
 
 	cb(s.ctx)
 }
 
 func (s *Serializer) logPanic(recovered any) {
-	if recovered == nil {
-		return
-	}
 	slog.Error(
 		"xsync: serializer callback panic",
 		"panic", recovered,

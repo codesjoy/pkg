@@ -241,3 +241,40 @@ func TestSerializerCloseIdempotent(t *testing.T) {
 		t.Fatalf("timeout waiting serializer done: %v", ctx.Err())
 	}
 }
+
+func TestSerializerShortLivedUnderLongLivedContext(t *testing.T) {
+	t.Parallel()
+
+	parentCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for i := 0; i < 100; i++ {
+		s := NewSerializer(parentCtx)
+		if err := s.Submit(func(context.Context) {}); err != nil {
+			t.Fatalf("Submit() error = %v", err)
+		}
+		s.Close()
+		<-s.Done()
+	}
+}
+
+func BenchmarkSerializer_Submit(b *testing.B) {
+	s := NewSerializer(context.Background())
+	defer func() {
+		s.Close()
+		<-s.Done()
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(b.N)
+	noop := func(context.Context) {
+		wg.Done()
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = s.Submit(noop)
+	}
+	wg.Wait()
+}

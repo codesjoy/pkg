@@ -19,17 +19,23 @@ import (
 	"sync"
 )
 
+const minUnboundedCap = 16
+
 // ErrQueueClosed indicates the queue cannot accept new items.
 var ErrQueueClosed = errors.New("xsync: queue closed")
 
 // Unbounded is a generic, goroutine-safe FIFO queue with unbounded capacity.
 //
-// It is suitable for producer/consumer style coordination where producers
-// should not block on queue capacity.
+// It uses a power-of-two ring buffer with adaptive shrinking so steady-state
+// operations avoid allocations while burst memory is reclaimed as items drain.
 type Unbounded[T any] struct {
 	mu       sync.Mutex
 	notEmpty *sync.Cond
-	queue    []T
+	buf      []T
+	head     int
+	tail     int
+	count    int
+	waiters  int
 	closed   bool
 }
 
@@ -44,14 +50,23 @@ func NewUnbounded[T any]() *Unbounded[T] {
 // It returns ErrQueueClosed when the queue has been closed.
 func (q *Unbounded[T]) Put(v T) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	if q.closed {
+		q.mu.Unlock()
 		return ErrQueueClosed
 	}
 
-	q.queue = append(q.queue, v)
-	q.notEmpty.Signal()
+	if q.count == len(q.buf) {
+		q.grow()
+	}
+	q.buf[q.tail] = v
+	q.tail = (q.tail + 1) & (len(q.buf) - 1)
+	q.count++
+	hasWaiters := q.waiters > 0
+	q.mu.Unlock()
+
+	if hasWaiters {
+		q.notEmpty.Signal()
+	}
 	return nil
 }
 
@@ -60,59 +75,108 @@ func (q *Unbounded[T]) Put(v T) error {
 // It returns ok=false only when the queue is closed and drained.
 func (q *Unbounded[T]) Get() (v T, ok bool) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	for len(q.queue) == 0 && !q.closed {
+	for q.count == 0 && !q.closed {
+		q.waiters++
 		q.notEmpty.Wait()
+		q.waiters--
 	}
 
-	if len(q.queue) == 0 {
+	if q.count == 0 {
+		q.mu.Unlock()
 		var zero T
 		return zero, false
 	}
 
-	return q.popFront(), true
+	v = q.popFront()
+	q.mu.Unlock()
+	return v, true
 }
 
 // TryGet pops and returns the oldest queued value without blocking.
 func (q *Unbounded[T]) TryGet() (v T, ok bool) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if len(q.queue) == 0 {
+	if q.count == 0 {
+		q.mu.Unlock()
 		var zero T
 		return zero, false
 	}
-	return q.popFront(), true
+
+	v = q.popFront()
+	q.mu.Unlock()
+	return v, true
 }
 
 // Close marks the queue as closed.
 // Close is idempotent.
 func (q *Unbounded[T]) Close() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	if q.closed {
+		q.mu.Unlock()
 		return
 	}
 	q.closed = true
-	q.notEmpty.Broadcast()
+	if q.count == 0 {
+		q.buf = nil
+		q.head = 0
+		q.tail = 0
+	}
+	hasWaiters := q.waiters > 0
+	q.mu.Unlock()
+
+	if hasWaiters {
+		q.notEmpty.Broadcast()
+	}
 }
 
 // Len returns the current number of queued items.
 func (q *Unbounded[T]) Len() int {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.queue)
+	n := q.count
+	q.mu.Unlock()
+	return n
 }
 
 func (q *Unbounded[T]) popFront() T {
-	v := q.queue[0]
+	v := q.buf[q.head]
 	var zero T
-	q.queue[0] = zero
-	q.queue = q.queue[1:]
-	if len(q.queue) == 0 {
-		q.queue = nil
+	q.buf[q.head] = zero
+	q.head = (q.head + 1) & (len(q.buf) - 1)
+	q.count--
+
+	if q.count == 0 {
+		if q.closed {
+			q.buf = nil
+		}
+		q.head = 0
+		q.tail = 0
+		return v
+	}
+
+	if len(q.buf) > minUnboundedCap && q.count <= len(q.buf)>>2 {
+		q.resize(len(q.buf) >> 1)
 	}
 	return v
+}
+
+func (q *Unbounded[T]) grow() {
+	newCap := minUnboundedCap
+	if len(q.buf) >= minUnboundedCap {
+		newCap = len(q.buf) << 1
+	}
+	q.resize(newCap)
+}
+
+func (q *Unbounded[T]) resize(newCap int) {
+	newBuf := make([]T, newCap)
+	if q.count > 0 {
+		if q.head < q.tail {
+			copy(newBuf, q.buf[q.head:q.tail])
+		} else {
+			n := copy(newBuf, q.buf[q.head:])
+			copy(newBuf[n:], q.buf[:q.tail])
+		}
+	}
+	q.buf = newBuf
+	q.head = 0
+	q.tail = q.count & (newCap - 1)
 }

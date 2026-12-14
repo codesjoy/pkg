@@ -90,9 +90,7 @@ func (r *Runner) Go(f func()) {
 		return
 	}
 
-	go r.run(context.Background(), func(context.Context) {
-		f()
-	})
+	go r.runNoCtx(f)
 }
 
 // GoWithCtx runs f in a new goroutine with ctx and recovers panic.
@@ -107,31 +105,43 @@ func (r *Runner) GoWithCtx(ctx context.Context, f func(context.Context)) {
 	go r.run(ctx, f)
 }
 
+func (r *Runner) runNoCtx(f func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.handlePanic(context.Background(), recovered)
+		}
+	}()
+
+	f()
+}
+
 func (r *Runner) run(ctx context.Context, f func(context.Context)) {
 	defer func() {
-		recovered := recover()
-		if recovered == nil {
-			return
-		}
-
-		stack := debug.Stack()
-		info := PanicInfo{
-			Recovered: recovered,
-			Stack:     stack,
-			Ctx:       ctx,
-		}
-
-		if r.logger != nil {
-			r.logger.Error(
-				"goroutine panic",
-				slog.Any("panic", recovered),
-				slog.String("stack", string(stack)),
-			)
-		}
-		if r.panicHandler != nil {
-			r.panicHandler(info)
+		if recovered := recover(); recovered != nil {
+			r.handlePanic(ctx, recovered)
 		}
 	}()
 
 	f(ctx)
+}
+
+func (r *Runner) handlePanic(ctx context.Context, recovered any) {
+	stack := debug.Stack()
+	info := PanicInfo{
+		Recovered: recovered,
+		Stack:     stack,
+		Ctx:       ctx,
+	}
+
+	if r.logger != nil {
+		r.logger.ErrorContext(
+			ctx,
+			"goroutine panic",
+			slog.Any("panic", recovered),
+			slog.String("stack", string(stack)),
+		)
+	}
+	if r.panicHandler != nil {
+		r.panicHandler(info)
+	}
 }

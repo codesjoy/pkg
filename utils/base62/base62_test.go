@@ -91,9 +91,20 @@ func TestDecodeInt64(t *testing.T) {
 }
 
 func TestDecodeInt64_Overflow(t *testing.T) {
-	_, err := DecodeInt64("zzzzzzzzzzzz")
-	if !errors.Is(err, ErrOverflow) {
-		t.Fatalf("DecodeInt64() error = %v, want overflow", err)
+	for _, input := range []string{"zzzzzzzzzzzz", "k9viXaIfiWi", "aaaaaaaaaaak9viXaIfiWi"} {
+		if _, err := DecodeInt64(input); !errors.Is(err, ErrOverflow) {
+			t.Fatalf("DecodeInt64(%q) error = %v, want overflow", input, err)
+		}
+	}
+
+	got, err := DecodeInt64("aaaaaaaaaaak9viXaIfiWh")
+	if err != nil || got != math.MaxInt64 {
+		t.Fatalf(
+			"DecodeInt64(leading-zero MaxInt64) = (%d, %v), want (%d, nil)",
+			got,
+			err,
+			math.MaxInt64,
+		)
 	}
 }
 
@@ -119,14 +130,31 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+var (
+	benchEncodedSink string
+	benchDecodedSink int64
+)
+
 func BenchmarkEncodeInt64(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		_, _ = EncodeInt64(123456789)
+		benchEncodedSink, _ = EncodeInt64(123456789)
+	}
+}
+
+func BenchmarkEncodeInt64_Small(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		benchEncodedSink, _ = EncodeInt64(42)
 	}
 }
 
 func BenchmarkDecodeInt64(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		_, _ = DecodeInt64("iwaUH")
+		benchDecodedSink, _ = DecodeInt64("iwaUH")
+	}
+}
+
+func BenchmarkDecodeInt64_Max(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		benchDecodedSink, _ = DecodeInt64("k9viXaIfiWh")
 	}
 }

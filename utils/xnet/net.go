@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -76,7 +76,7 @@ func ListLocalAddrs(ctx context.Context, opts LocalAddrOptions) ([]netip.Addr, e
 		return nil, fmt.Errorf("xnet: list interfaces: %w", err)
 	}
 
-	rawAddrs := make([]netip.Addr, 0, len(ifaces))
+	filtered := make([]netip.Addr, 0, len(ifaces)*2)
 	for _, iface := range ifaces {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -97,24 +97,84 @@ func ListLocalAddrs(ctx context.Context, opts LocalAddrOptions) ([]netip.Addr, e
 				continue
 			}
 
-			addr, ok := netip.AddrFromSlice(ip)
+			rawAddr, ok := netip.AddrFromSlice(ip)
 			if !ok {
 				continue
 			}
-			rawAddrs = append(rawAddrs, addr)
+			if addr, ok := acceptAddr(rawAddr, opts); ok {
+				filtered = append(filtered, addr)
+			}
 		}
 	}
 
-	return filterAndSortAddrs(rawAddrs, opts), nil
+	if len(filtered) == 0 {
+		return []netip.Addr{}, nil
+	}
+	if len(filtered) > 1 {
+		slices.SortFunc(filtered, netip.Addr.Compare)
+		filtered = slices.Compact(filtered)
+	}
+	return filtered, nil
 }
 
 // SelectLocalAddr selects one local address according to LocalAddrOptions.
 func SelectLocalAddr(ctx context.Context, opts LocalAddrOptions) (netip.Addr, error) {
-	addrs, err := ListLocalAddrs(ctx, opts)
-	if err != nil {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
 		return netip.Addr{}, err
 	}
-	return selectFromCandidates(addrs, opts)
+
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("xnet: list interfaces: %w", err)
+	}
+
+	var (
+		bestAddr netip.Addr
+		bestTier uint8 = 3
+		hasBest  bool
+	)
+
+	for _, iface := range ifaces {
+		if err := ctx.Err(); err != nil {
+			return netip.Addr{}, err
+		}
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+
+		ifaceAddrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+
+		for _, ifaceAddr := range ifaceAddrs {
+			ip, ok := addrToIP(ifaceAddr)
+			if !ok {
+				continue
+			}
+			rawAddr, ok := netip.AddrFromSlice(ip)
+			if !ok {
+				continue
+			}
+			addr, ok := acceptAddr(rawAddr, opts)
+			if !ok {
+				continue
+			}
+
+			tier := candidateTier(addr, opts)
+			if !hasBest || tier < bestTier || (tier == bestTier && addr.Compare(bestAddr) < 0) {
+				hasBest = true
+				bestTier = tier
+				bestAddr = addr
+			}
+		}
+	}
+
+	if !hasBest {
+		return netip.Addr{}, ErrNoUsableAddress
+	}
+	return bestAddr, nil
 }
 
 // ListenTCPRandom listens on a random TCP port and returns an open listener.
@@ -163,6 +223,13 @@ func normalizeContext(ctx context.Context) context.Context {
 }
 
 func normalizeListenNetwork(network string) (string, error) {
+	switch network {
+	case "":
+		return "tcp", nil
+	case "tcp", "tcp4", "tcp6":
+		return network, nil
+	}
+
 	normalized := strings.ToLower(strings.TrimSpace(network))
 	if normalized == "" {
 		return "tcp", nil
@@ -194,49 +261,51 @@ func addrToIP(addr net.Addr) (net.IP, bool) {
 	}
 }
 
+func acceptAddr(rawAddr netip.Addr, opts LocalAddrOptions) (netip.Addr, bool) {
+	addr := rawAddr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() {
+		return netip.Addr{}, false
+	}
+
+	switch opts.Family {
+	case FamilyIPv4:
+		if !addr.Is4() {
+			return netip.Addr{}, false
+		}
+	case FamilyIPv6:
+		if !addr.Is6() {
+			return netip.Addr{}, false
+		}
+	}
+
+	if !opts.IncludeLoopback && addr.IsLoopback() {
+		return netip.Addr{}, false
+	}
+	if !opts.IncludeLinkLocal && (addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()) {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
 func filterAndSortAddrs(rawAddrs []netip.Addr, opts LocalAddrOptions) []netip.Addr {
 	if len(rawAddrs) == 0 {
 		return []netip.Addr{}
 	}
 
-	seen := make(map[netip.Addr]struct{}, len(rawAddrs))
 	filtered := make([]netip.Addr, 0, len(rawAddrs))
-
 	for _, rawAddr := range rawAddrs {
-		addr := rawAddr.Unmap()
-		if !addr.IsValid() || addr.IsUnspecified() {
-			continue
+		if addr, ok := acceptAddr(rawAddr, opts); ok {
+			filtered = append(filtered, addr)
 		}
-
-		switch opts.Family {
-		case FamilyIPv4:
-			if !addr.Is4() {
-				continue
-			}
-		case FamilyIPv6:
-			if !addr.Is6() {
-				continue
-			}
-		}
-
-		if !opts.IncludeLoopback && addr.IsLoopback() {
-			continue
-		}
-		if !opts.IncludeLinkLocal && (addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()) {
-			continue
-		}
-
-		if _, exists := seen[addr]; exists {
-			continue
-		}
-		seen[addr] = struct{}{}
-		filtered = append(filtered, addr)
 	}
 
-	sort.Slice(filtered, func(i, j int) bool {
-		return filtered[i].Compare(filtered[j]) < 0
-	})
-
+	if len(filtered) == 0 {
+		return []netip.Addr{}
+	}
+	if len(filtered) > 1 {
+		slices.SortFunc(filtered, netip.Addr.Compare)
+		filtered = slices.Compact(filtered)
+	}
 	return filtered
 }
 
@@ -245,22 +314,43 @@ func selectFromCandidates(candidates []netip.Addr, opts LocalAddrOptions) (netip
 		return netip.Addr{}, ErrNoUsableAddress
 	}
 
-	privateCandidates := make([]netip.Addr, 0, len(candidates))
-	publicCandidates := make([]netip.Addr, 0, len(candidates))
+	var (
+		bestAddr netip.Addr
+		bestTier uint8 = 3
+	)
 	for _, addr := range candidates {
-		if isPrivateCandidate(addr, opts.ExcludeCGNAT) {
-			privateCandidates = append(privateCandidates, addr)
-			continue
-		}
-		if addr.IsGlobalUnicast() {
-			publicCandidates = append(publicCandidates, addr)
+		tier := candidateTier(addr, opts)
+		if tier < bestTier {
+			bestTier = tier
+			bestAddr = addr
+			if bestTier == 0 {
+				return bestAddr, nil
+			}
 		}
 	}
 
+	return bestAddr, nil
+}
+
+func candidateTier(addr netip.Addr, opts LocalAddrOptions) uint8 {
+	isPriv := isPrivateCandidate(addr, opts.ExcludeCGNAT)
 	if opts.PreferPublic {
-		return pickFirstCandidate(publicCandidates, privateCandidates, candidates), nil
+		if !isPriv && addr.IsGlobalUnicast() {
+			return 0
+		}
+		if isPriv {
+			return 1
+		}
+		return 2
 	}
-	return pickFirstCandidate(privateCandidates, publicCandidates, candidates), nil
+
+	if isPriv {
+		return 0
+	}
+	if addr.IsGlobalUnicast() {
+		return 1
+	}
+	return 2
 }
 
 func isPrivateCandidate(addr netip.Addr, excludeCGNAT bool) bool {
@@ -272,13 +362,4 @@ func isPrivateCandidate(addr netip.Addr, excludeCGNAT bool) bool {
 		return false
 	}
 	return cgnatPrefix.Contains(addr)
-}
-
-func pickFirstCandidate(candidates ...[]netip.Addr) netip.Addr {
-	for _, group := range candidates {
-		if len(group) > 0 {
-			return group[0]
-		}
-	}
-	return netip.Addr{}
 }

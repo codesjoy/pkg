@@ -171,3 +171,18 @@ func waitWG(t *testing.T, wg *sync.WaitGroup) {
 
 	waitDone(t, done)
 }
+
+func BenchmarkRunnerGo(b *testing.B) {
+	runner := New(WithLogger(nil))
+	var wg sync.WaitGroup
+	wg.Add(b.N)
+	fn := func() {
+		wg.Done()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		runner.Go(fn)
+	}
+	wg.Wait()
+}

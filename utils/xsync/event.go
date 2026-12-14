@@ -17,12 +17,14 @@ package xsync
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // Event represents a one-time signal which may be fired in the future.
 type Event struct {
-	once sync.Once
-	done chan struct{}
+	fired atomic.Bool
+	once  sync.Once
+	done  chan struct{}
 }
 
 // NewEvent returns a new, ready-to-use Event.
@@ -33,9 +35,14 @@ func NewEvent() *Event {
 // Fire signals the event.
 // It returns true only for the first successful signal.
 func (e *Event) Fire() bool {
+	if e.fired.Load() {
+		return false
+	}
+
 	fired := false
 	e.once.Do(func() {
 		close(e.done)
+		e.fired.Store(true)
 		fired = true
 	})
 	return fired
@@ -48,6 +55,10 @@ func (e *Event) Done() <-chan struct{} {
 
 // HasFired reports whether Fire has been called.
 func (e *Event) HasFired() bool {
+	if e.fired.Load() {
+		return true
+	}
+
 	select {
 	case <-e.done:
 		return true
@@ -59,6 +70,9 @@ func (e *Event) HasFired() bool {
 // Wait blocks until the event fires or the context is canceled.
 // A nil context is treated as context.Background().
 func (e *Event) Wait(ctx context.Context) error {
+	if e.fired.Load() {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
